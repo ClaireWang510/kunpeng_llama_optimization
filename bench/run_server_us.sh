@@ -1,0 +1,40 @@
+#!/bin/bash
+# E3: real llama-server with single-forward U_S specialization vs U_F baseline.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+LLAMA=/data/home/2601213448/llama.cpp/build/bin/llama-server
+MODEL=/data/home/2601213448/models/Qwen3-4B-Q4_0.gguf
+PORT=8099
+OUT=results/server_us
+LOG=logs/server_us
+mkdir -p "$OUT" "$LOG"
+export OMP_NUM_THREADS=32 OMP_PROC_BIND=close OMP_PLACES=cores
+
+stop_server() { pkill -x llama-server 2>/dev/null || true; }
+trap stop_server EXIT
+
+run_cfg() {
+  local name="$1" spec="$2" nreps="$3"
+  stop_server; sleep 1
+  local trace="$OUT/trace_${name}.jsonl"; rm -f "$trace"
+  LLAMA_SCHED_TRACE_FILE="$trace" GGML_FA_MULTI_MAX_N=0 GGML_FA_DECODE_GQA=fused \
+    GGML_FA_SPECIALIZED="$spec" taskset -c 0-15,24-39 timeout 900 \
+    "$LLAMA" -m "$MODEL" -c 8192 -np 4 --kv-unified -t 32 -b 2048 -ub 512 \
+    --no-cache-prompt --sched-trace --sched-prefill-budget 128 \
+    --host 127.0.0.1 --port "$PORT" > "$LOG/${name}.log" 2>&1 &
+  local pid=$!
+  for _ in $(seq 1 90); do
+    if curl -sf "http://127.0.0.1:$PORT/health" >/dev/null; then break; fi
+    sleep 1
+  done
+  python3 bench/server_mixed_bench.py --base "http://127.0.0.1:$PORT" \
+    --label "$name" --warm 3 --warm-kchars 2.2 --warm-predict 96 --ready-tokens 8 \
+    --cold-kchars 4 --cold-predict 1 --reps "$nreps" \
+    --out "$OUT/bench_${name}.json" > "$LOG/${name}_bench.log" 2>&1
+  stop_server; wait "$pid" 2>/dev/null || true
+  echo "done $name"
+}
+
+run_cfg fused_budget128 "" 2
+run_cfg us_budget128 us 2
+run_cfg usp_budget128 usp 2

@@ -1,0 +1,10 @@
+bin/
+build/
+*.bin
+*.gguf
+*.o
+*.so
+*.log
+__pycache__/
+.pytest_cache/
+results/**/profiles*/

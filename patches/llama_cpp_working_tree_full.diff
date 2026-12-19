@@ -1,0 +1,2157 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index e99b48c..5907fb8 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1720,6 +1720,85 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.cache_idle_slots = value;
+         }
+     ).set_env("LLAMA_ARG_CACHE_IDLE_SLOTS").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--sched-policy"}, "{fcfs,srpt}",
++        string_format("prompt prefill scheduling policy (default: %s)", params.sched_policy.c_str()),
++        [](common_params & params, const std::string & value) {
++            if (value != "fcfs" && value != "srpt") {
++                throw std::invalid_argument("sched policy must be 'fcfs' or 'srpt'");
++            }
++            params.sched_policy = value;
++        }
++    ).set_env("LLAMA_ARG_SCHED_POLICY").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--sched-aging-ms"}, "N",
++        string_format("promote prompts that waited longer than N ms ahead of shorter ones (default: %d, 0 = disabled)",
++            params.sched_aging_ms),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("sched aging must be non-negative");
++            }
++            params.sched_aging_ms = value;
++        }
++    ).set_env("LLAMA_ARG_SCHED_AGING_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--sched-prefill-budget"}, "N",
++        string_format("max prompt tokens added per step (default: %d, 0 = n_batch)", params.sched_prefill_budget),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("sched prefill budget must be non-negative");
++            }
++            params.sched_prefill_budget = value;
++        }
++    ).set_env("LLAMA_ARG_SCHED_PREFILL_BUDGET").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--sched-trace"},
++        string_format("log per-step prefill scheduling decisions (default: %s)", params.sched_trace ? "enabled" : "disabled"),
++        [](common_params & params) {
++            params.sched_trace = true;
++        }
++    ).set_env("LLAMA_ARG_SCHED_TRACE").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--sched-budget-slo-ms"}, "N",
++        string_format("target active-decode gap for dynamic prefill budget (default: %d, 0 = static budget)",
++            params.sched_budget_slo_ms),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("sched budget SLO must be non-negative");
++            }
++            params.sched_budget_slo_ms = value;
++        }
++    ).set_env("LLAMA_ARG_SCHED_BUDGET_SLO_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--sched-budget-min"}, "N",
++        string_format("minimum dynamic prefill budget (default: %d)", params.sched_budget_min),
++        [](common_params & params, int value) {
++            if (value < 1) {
++                throw std::invalid_argument("sched budget min must be positive");
++            }
++            params.sched_budget_min = value;
++        }
++    ).set_env("LLAMA_ARG_SCHED_BUDGET_MIN").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--sched-budget-max"}, "N",
++        string_format("maximum dynamic prefill budget (default: %d, 0 = n_batch)", params.sched_budget_max),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("sched budget max must be non-negative");
++            }
++            params.sched_budget_max = value;
++        }
++    ).set_env("LLAMA_ARG_SCHED_BUDGET_MAX").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--sched-budget-cold"}, "N",
++        string_format("per-slot cap for an uncached prompt (default: %d, 0 = no cap)", params.sched_budget_cold),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("sched budget cold must be non-negative");
++            }
++            params.sched_budget_cold = value;
++        }
++    ).set_env("LLAMA_ARG_SCHED_BUDGET_COLD").set_examples({LLAMA_EXAMPLE_SERVER}));
+     add_opt(common_arg(
+         {"--context-shift"},
+         {"--no-context-shift"},
+diff --git a/common/common.h b/common/common.h
+index a8e89ed..b458484 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -664,6 +664,18 @@ struct common_params {
+     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
+     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+ 
++    // agent serving prefill scheduling
++    std::string sched_policy         = "fcfs"; // fcfs or srpt
++    int32_t     sched_aging_ms       = 0;      // 0 = disabled, promote long-waiting prompts after this time
++    int32_t     sched_prefill_budget = 0;      // max prompt tokens per step, 0 = n_batch
++    bool        sched_trace          = false;  // log per-step scheduling decisions
++
++    // dynamic prefill budget: target an active-decode gap, 0 = disabled
++    int32_t     sched_budget_slo_ms = 0;
++    int32_t     sched_budget_min    = 64;
++    int32_t     sched_budget_max    = 0;       // 0 = n_batch
++    int32_t     sched_budget_cold   = 0;       // per-slot cap for an uncached prompt, 0 = no cap
++
+     // llama-connect params
+     bool        server_connect      = false;
+     std::string server_connect_code = "";
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 2f466e2..2464833 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -603,6 +603,12 @@ extern "C" {
+     GGML_API const char * ggml_unary_op_name(enum ggml_unary_op op);
+     GGML_API const char * ggml_glu_op_name(enum ggml_glu_op op);
+     GGML_API const char * ggml_op_desc(const struct ggml_tensor * t); // unary or op name
++    GGML_API void ggml_cpu_profile_reset(void);
++    GGML_API void ggml_cpu_profile_dump(const char * path);
++    GGML_API void ggml_cpu_set_fa_decode_gqa_mode(int mode);
++    GGML_API void ggml_cpu_set_fa_decode_gqa_shape(int g, int chunks);
++    GGML_API void ggml_cpu_fa_get_path_counts(long long out[3]);
++    GGML_API void ggml_cpu_fa_reset_path_counts(void);
+ 
+     GGML_API size_t  ggml_element_size(const struct ggml_tensor * tensor);
+ 
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index ba075ff..336ab02 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -582,6 +582,127 @@ struct ggml_state {
+ 
+ static struct ggml_state g_state = {0};
+ 
++
++// ---------------------------------------------------------------------------
++// Optional lightweight per-op wall-time profiler (GGML_OP_PROFILE=1).
++// Only thread 0 records; timing brackets the node barrier so it includes
++// all worker threads.  Disabled path costs one cached branch per node.
++// ---------------------------------------------------------------------------
++#define GGML_PROF_MAX_CATS 32
++struct ggml_prof_cat {
++    char name[64];
++    uint64_t ns;
++    uint64_t count;
++};
++static struct ggml_prof_cat g_prof_cats[GGML_PROF_MAX_CATS];
++static int      g_prof_ncats   = 0;
++static uint64_t g_prof_op_ns[GGML_OP_COUNT];
++static uint64_t g_prof_op_cnt[GGML_OP_COUNT];
++static int      g_prof_env_init = 0;
++static int      g_prof_enabled  = 0;
++
++uint64_t g_fa_compute_ns = 0;
++uint64_t g_fa_barrier_ns = 0;
++uint64_t g_fa_reduce_ns  = 0;
++uint64_t g_fa_calls      = 0;
++
++static uint64_t ggml_prof_now_ns(void) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
++}
++
++static void ggml_prof_ensure_init(void) {
++    if (!g_prof_env_init) {
++        const char * e = getenv("GGML_OP_PROFILE");
++        g_prof_enabled = (e && e[0] && e[0] != '0');
++        g_prof_env_init = 1;
++    }
++}
++
++static int ggml_prof_active(void) {
++    ggml_prof_ensure_init();
++    return g_prof_enabled;
++}
++
++static const char * ggml_prof_category(const struct ggml_tensor * node) {
++    const enum ggml_op op = node->op;
++    if (op == GGML_OP_FLASH_ATTN_EXT) return "attention_fa";
++    if (op == GGML_OP_MUL_MAT || op == GGML_OP_MUL_MAT_ID) {
++        const struct ggml_tensor * w = node->src[0];
++        const char * n = w ? w->name : "";
++        if (n && (strstr(n, "attn_q") || strstr(n, "attn_k") || strstr(n, "attn_v"))) return "qkv_proj";
++        if (n && strstr(n, "attn_output")) return "attn_out_proj";
++        if (n && (strstr(n, "ffn_") || strstr(n, "ffn."))) return "ffn";
++        if (n && (strstr(n, "token_embd") || strstr(n, "output"))) return "output_head";
++        if (w && !ggml_is_quantized(w->type)) return "matmul_activation";
++        return "projection_other";
++    }
++    if (op == GGML_OP_SOFT_MAX || op == GGML_OP_SOFT_MAX_BACK) return "softmax";
++    if (op == GGML_OP_CPY || op == GGML_OP_DUP || op == GGML_OP_SET_ROWS || op == GGML_OP_SET) return "kv_write_copy";
++    if (op == GGML_OP_RMS_NORM || op == GGML_OP_NORM || op == GGML_OP_MUL || op == GGML_OP_ADD || op == GGML_OP_SCALE) return "norm_elementwise";
++    if (op == GGML_OP_ROPE) return "rope";
++    if (op == GGML_OP_GET_ROWS) return "get_rows";
++    if (op == GGML_OP_CONT || op == GGML_OP_RESHAPE || op == GGML_OP_VIEW || op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE) return "layout_view";
++    return "other";
++}
++
++static void ggml_prof_record(const struct ggml_tensor * node, uint64_t dt) {
++    if (node->op < 0 || node->op >= GGML_OP_COUNT) return;
++    g_prof_op_ns[node->op] += dt;
++    g_prof_op_cnt[node->op] += 1;
++    const char * cat = ggml_prof_category(node);
++    for (int i = 0; i < g_prof_ncats; ++i) {
++        if (strcmp(g_prof_cats[i].name, cat) == 0) {
++            g_prof_cats[i].ns += dt;
++            g_prof_cats[i].count += 1;
++            return;
++        }
++    }
++    if (g_prof_ncats < GGML_PROF_MAX_CATS) {
++        snprintf(g_prof_cats[g_prof_ncats].name, sizeof(g_prof_cats[g_prof_ncats].name), "%s", cat);
++        g_prof_cats[g_prof_ncats].ns = dt;
++        g_prof_cats[g_prof_ncats].count = 1;
++        g_prof_ncats++;
++    }
++}
++
++GGML_API void ggml_cpu_profile_reset(void) {
++    g_prof_ncats = 0;
++    memset(g_prof_cats, 0, sizeof(g_prof_cats));
++    memset(g_prof_op_ns, 0, sizeof(g_prof_op_ns));
++    memset(g_prof_op_cnt, 0, sizeof(g_prof_op_cnt));
++    g_fa_compute_ns = g_fa_barrier_ns = g_fa_reduce_ns = 0;
++    g_fa_calls = 0;
++}
++
++GGML_API void ggml_cpu_profile_dump(const char * path) {
++    FILE * f = path ? fopen(path, "w") : stderr;
++    if (!f) return;
++    uint64_t total = 0;
++    for (int i = 0; i < g_prof_ncats; ++i) total += g_prof_cats[i].ns;
++    fprintf(f, "{\n  \"total_ms\": %.6f,\n  \"categories\": [\n", total / 1e6);
++    for (int i = 0; i < g_prof_ncats; ++i) {
++        fprintf(f, "    {\"name\": \"%s\", \"count\": %llu, \"ms\": %.6f, \"pct\": %.3f}%s\n",
++                g_prof_cats[i].name, (unsigned long long) g_prof_cats[i].count,
++                g_prof_cats[i].ns / 1e6,
++                total ? 100.0 * (double) g_prof_cats[i].ns / (double) total : 0.0,
++                i + 1 < g_prof_ncats ? "," : "");
++    }
++    fprintf(f, "  ],\n  \"fa_internal\": {\"calls\": %llu, \"compute_ms\": %.6f, \"barrier_ms\": %.6f, \"reduce_ms\": %.6f},\n  \"ops\": [\n",
++            (unsigned long long) g_fa_calls, g_fa_compute_ns / 1e6, g_fa_barrier_ns / 1e6, g_fa_reduce_ns / 1e6);
++    int first = 1;
++    for (int op = 0; op < GGML_OP_COUNT; ++op) {
++        if (!g_prof_op_cnt[op]) continue;
++        fprintf(f, "%s    {\"name\": \"%s\", \"count\": %llu, \"ms\": %.6f}",
++                first ? "" : ",\n", ggml_op_name((enum ggml_op) op),
++                (unsigned long long) g_prof_op_cnt[op], g_prof_op_ns[op] / 1e6);
++        first = 0;
++    }
++    fprintf(f, "\n  ]\n}\n");
++    if (path) fclose(f);
++}
++
+ void ggml_barrier(struct ggml_threadpool * tp) {
+     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
+     if (n_threads == 1) {
+@@ -3031,6 +3152,7 @@ struct ggml_cplan ggml_graph_plan(
+                 case GGML_OP_FLASH_ATTN_EXT:
+                     {
+                         const int64_t neq2 = node->src[0]->ne[2]; // number of query heads
++                        const int64_t neq3 = node->src[0]->ne[3]; // number of streams (multi-sequence)
+                         const int64_t DK = node->src[1]->ne[0];
+                         const int64_t DV = node->src[2]->ne[0];
+ 
+@@ -3038,10 +3160,15 @@ struct ggml_cplan ggml_graph_plan(
+                         // Per-thread: Q_q + KQ + mask + VKQ32 + V32 + K_f32 + padding
+                         size_t prefill  = sizeof(float)*(GGML_FA_TILE_Q*DK + 2*GGML_FA_TILE_Q*GGML_FA_TILE_KV + GGML_FA_TILE_Q*DV + GGML_FA_TILE_KV*DV + GGML_FA_TILE_KV*DK)*n_tasks;
+ 
+-                        // Decode path: n_kv_chunks = n_tasks (one chunk per thread)
+-                        // Per-thread: VKQ accmulator (DV), partial M, partial S + intra-thread scratch for V, Q and VKQ
++                        // Decode path: partials are [stream][q_head][kv_chunk][M,S,VKQ]
+                         size_t n_chunks = n_tasks;
+-                        size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
++                        const char * ce = getenv("GGML_FA_CHUNKS");
++                        if (ce && ce[0]) {
++                            int c = atoi(ce);
++                            if (c > 0 && c <= 64) n_chunks = (size_t) c;
++                        }
++                        size_t decode   = sizeof(float)*((size_t)neq2*(size_t)neq3*n_chunks*(2+DV)
++                                          + (size_t)n_tasks*(DK + 2*DV + CACHE_LINE_SIZE_F32));
+ 
+                         cur += MAX(prefill, decode);
+                     } break;
+@@ -3170,6 +3297,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
+ #endif
+ 
++    const int prof = (state->ith == 0) ? ggml_prof_active() : 0;
+     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
+         struct ggml_tensor * node = cgraph->nodes[node_n];
+ 
+@@ -3182,6 +3310,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+             continue;
+         }
+ 
++        uint64_t prof_t0 = prof ? ggml_prof_now_ns() : 0;
++
+         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
+         // Try fused ops, fall back to normal compute
+         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+@@ -3200,6 +3330,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+         if (node_n + 1 < cgraph->n_nodes) {
+             ggml_barrier(state->threadpool);
+         }
++        if (prof) {
++            ggml_prof_record(node, ggml_prof_now_ns() - prof_t0);
++        }
+     }
+ 
+ #ifdef GGML_USE_OPENMP
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index f984f13..a8fc462 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -8,6 +8,9 @@
+ #include "unary-ops.h"
+ #include "vec.h"
+ 
++#if defined(__ARM_NEON)
++#include <arm_neon.h>
++#endif
+ #include <algorithm>
+ #include <cfloat>
+ #include <cmath>
+@@ -8967,6 +8970,19 @@ void ggml_compute_forward_top_k(
+     }
+ }
+ 
++#include <time.h>
++extern "C" {
++extern uint64_t g_fa_compute_ns;
++extern uint64_t g_fa_barrier_ns;
++extern uint64_t g_fa_reduce_ns;
++extern uint64_t g_fa_calls;
++}
++static inline uint64_t ggml_fa_now_ns(void) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
++}
++
+ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
+         const ggml_compute_params * params,
+         ggml_tensor * dst,
+@@ -9187,6 +9203,1010 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
+     }
+ }
+ 
++
++// Decode-only GQA-aware KV-chunk kernel on the real ggml KV layout.
++// Processes g query heads sharing one KV head per pass over the KV chunk, so
++// K/V are read once per subgroup instead of once per query head.
++static int g_fa_decode_gqa_override = -1; // -1=env, 0=baseline, 1=generic full, 2=fused f32, 3=fused f16-Q, 4=fused native-compat
++static int g_fa_fused_precision = 0; // 0=F32 Q/K + F32 acc, 1=Q rounded to F16 + F32 acc, 2=F16 Q + FP16 QK acc (native-compatible)
++static int g_fa_fused_chunks = 0;    // 0=auto (n_threads), otherwise explicit KV chunk count
++static int g_fa_fused_g_force = 0;   // 0=auto (min(4,rk)), otherwise 1/2/4
++static long long g_fa_path_counts[3] = {0, 0, 0}; // base, generic, fused
++extern "C" void ggml_cpu_fa_get_path_counts(long long out[3]) { out[0]=g_fa_path_counts[0]; out[1]=g_fa_path_counts[1]; out[2]=g_fa_path_counts[2]; }
++extern "C" void ggml_cpu_fa_reset_path_counts(void) { g_fa_path_counts[0]=g_fa_path_counts[1]=g_fa_path_counts[2]=0; }
++extern "C" void ggml_cpu_set_fa_decode_gqa_shape(int g, int chunks) {
++    g_fa_fused_g_force = g;
++    g_fa_fused_chunks = chunks;
++}
++// Experimental single-forward phase-aware specialization (P2): first n_prefill
++// tokens use Q-tiled GQA fused (token reuse), remaining tokens use Q_TILE=1 fused.
++// mode: 0=off, 1=serial phases with barrier, 2=combined task pool (no phase barrier).
++static int g_fa_spec_mode = 0;
++static int g_fa_spec_n_prefill = 0;
++static int g_fa_spec_q_tile = 4;
++static int g_fa_spec_decode_first = 0;
++extern "C" void ggml_cpu_set_fa_specialized(int mode, int n_prefill, int q_tile) {
++    g_fa_spec_mode = mode;
++    g_fa_spec_n_prefill = n_prefill;
++    g_fa_spec_q_tile = q_tile > 0 ? q_tile : 4;
++}
++extern "C" void ggml_cpu_set_fa_specialized_order(int decode_first) {
++    g_fa_spec_decode_first = decode_first != 0;
++}
++static long long g_fa_spec_calls = 0;
++static uint64_t g_fa_spec_phase_ns[3] = {0, 0, 0};
++extern "C" void ggml_cpu_fa_spec_get_calls(long long * out) { *out = g_fa_spec_calls; }
++extern "C" void ggml_cpu_fa_spec_reset_calls(void) { g_fa_spec_calls = 0; }
++extern "C" void ggml_cpu_fa_spec_phase_times(long long out[3]) {
++    out[0] = (long long) g_fa_spec_phase_ns[0];
++    out[1] = (long long) g_fa_spec_phase_ns[1];
++    out[2] = (long long) g_fa_spec_phase_ns[2];
++}
++extern "C" void ggml_cpu_fa_spec_reset_phase_times(void) {
++    g_fa_spec_phase_ns[0] = g_fa_spec_phase_ns[1] = g_fa_spec_phase_ns[2] = 0;
++}
++extern "C" void ggml_cpu_set_fa_decode_gqa_mode(int mode) {
++    g_fa_decode_gqa_override = mode;
++    if (mode >= 2 && mode <= 4) g_fa_fused_precision = mode - 2;
++    else g_fa_fused_precision = 0;
++}
++static void ggml_fa_init_env_shape(void) {
++    static int inited = 0;
++    if (inited) return;
++    inited = 1;
++    const char * cg = getenv("GGML_FA_GQA_G");
++    if (cg && cg[0]) g_fa_fused_g_force = atoi(cg);
++    const char * cc = getenv("GGML_FA_CHUNKS");
++    if (cc && cc[0]) g_fa_fused_chunks = atoi(cc);
++}
++static int ggml_fa_decode_gqa_group(void) {
++    if (g_fa_decode_gqa_override >= 0) {
++        if (g_fa_decode_gqa_override == 0) return 0;
++        if (g_fa_decode_gqa_override >= 2) return -2;
++        return -1;
++    }
++    static int cached = -2;
++    if (cached == -2) {
++        const char * e = getenv("GGML_FA_DECODE_GQA");
++        if (!e || !e[0] || e[0] == '0') cached = 0;
++        else if (strcmp(e, "on") == 0 || strcmp(e, "full") == 0) cached = -1;
++        else if (strcmp(e, "fused") == 0 || strcmp(e, "neon") == 0) { cached = -2; g_fa_fused_precision = 0; }
++        else if (strcmp(e, "fused_f16q") == 0) { cached = -2; g_fa_fused_precision = 1; }
++        else if (strcmp(e, "fused_compat") == 0) { cached = -2; g_fa_fused_precision = 2; }
++        else cached = atoi(e);
++        if (cached < 1 && cached != -1 && cached != -2) cached = 0;
++        ggml_fa_init_env_shape();
++    }
++    return cached;
++}
++
++
++#if defined(__ARM_NEON)
++// Fused NEON multi-head block: G query heads share one K/V load + fp16->fp32
++// conversion per token, in registers for QK and in one V pass for V update.
++// precision_mode:
++//   0 = current fused: Q FP32 x K(->FP32), FP32 FMA accumulation
++//   1 = Q rounded to FP16 then upcast, K(->FP32), FP32 FMA accumulation
++//   2 = native-compatible: Q FP16, exact ggml_vec_dot_f16 QK accumulation,
++//       per-head V update via the same scalar/vector helpers as native
++// rows != nullptr selects K/V rows through kv_rows (unified multi-sequence cache).
++template <int G>
++static inline void ggml_fa_decode_fused_block_f16(
++        const char * q_head0, size_t nbq2,
++        const char * k_base, size_t nbk1,
++        const char * v_base, size_t nbv1,
++        int64_t DK, int64_t DV,
++        int64_t ic_start, int64_t ic_end,
++        const ggml_fp16_t * mask_row, const int32_t * rows, int precision_mode,
++        float scale,
++        float * m_out, float * s_out, float * acc_blk) {
++
++    for (int qi = 0; qi < G; ++qi) {
++        m_out[qi] = -INFINITY;
++        s_out[qi] = 0.0f;
++        memset(acc_blk + qi * DV, 0, (size_t) DV * sizeof(float));
++    }
++    __fp16 qf16[G][256];
++    if (precision_mode == 1) {
++        for (int qi = 0; qi < G; ++qi) {
++            const float * qp = (const float *) (q_head0 + qi * nbq2);
++            for (int64_t d = 0; d < DK; d += 4) {
++                float32x4_t q4 = vld1q_f32(qp + d);
++                vst1_f16(qf16[qi] + d, vcvt_f16_f32(q4));
++            }
++        }
++    }
++    for (int64_t ic = ic_start; ic < ic_end; ++ic) {
++        float mv = 0.0f;
++        if (mask_row) {
++            mv = GGML_CPU_FP16_TO_FP32(mask_row[ic]);
++            if (mv == -INFINITY) continue;
++        }
++        const int64_t ik1 = rows ? (int64_t) rows[ic] : ic;
++        if (ik1 < 0) continue;
++        const __fp16 * kk = (const __fp16 *) (k_base + ik1 * nbk1);
++        float sa[G], w[G];
++        if (precision_mode == 2) {
++            for (int qi = 0; qi < G; ++qi) {
++                const float * qp = (const float *) (q_head0 + qi * nbq2);
++                float dot = 0.0f;
++                ggml_vec_dot_f16_f32((int) DK, &dot, 0, (const ggml_fp16_t *) kk, 0, qp, 0, 1);
++                float sv = dot * scale;
++                sv += mv;
++                if (sv > m_out[qi]) {
++                    float ms = expf(m_out[qi] - sv);
++                    m_out[qi] = sv;
++                    s_out[qi] = s_out[qi] * ms + 1.0f;
++                    sa[qi] = ms;
++                    w[qi] = 1.0f;
++                } else {
++                    float vs = expf(sv - m_out[qi]);
++                    s_out[qi] += vs;
++                    sa[qi] = 1.0f;
++                    w[qi] = vs;
++                }
++            }
++        } else {
++            float32x4_t dlo[G], dhi[G];
++            for (int qi = 0; qi < G; ++qi) {
++                dlo[qi] = vdupq_n_f32(0.0f);
++                dhi[qi] = vdupq_n_f32(0.0f);
++            }
++            for (int64_t d = 0; d < DK; d += 8) {
++                float16x8_t k8 = vld1q_f16(kk + d);
++                float32x4_t klo = vcvt_f32_f16(vget_low_f16(k8));
++                float32x4_t khi = vcvt_f32_f16(vget_high_f16(k8));
++                for (int qi = 0; qi < G; ++qi) {
++                    float32x4_t qlo, qhi;
++                    if (precision_mode == 1) {
++                        float16x8_t q8 = vld1q_f16(qf16[qi] + d);
++                        qlo = vcvt_f32_f16(vget_low_f16(q8));
++                        qhi = vcvt_f32_f16(vget_high_f16(q8));
++                    } else {
++                        const float * qp = (const float *) (q_head0 + qi * nbq2) + d;
++                        qlo = vld1q_f32(qp);
++                        qhi = vld1q_f32(qp + 4);
++                    }
++                    dlo[qi] = vfmaq_f32(dlo[qi], qlo, klo);
++                    dhi[qi] = vfmaq_f32(dhi[qi], qhi, khi);
++                }
++            }
++            for (int qi = 0; qi < G; ++qi) {
++                float sv = vaddvq_f32(vaddq_f32(dlo[qi], dhi[qi])) * scale + mv;
++                if (sv > m_out[qi]) {
++                    float ms = expf(m_out[qi] - sv);
++                    m_out[qi] = sv;
++                    s_out[qi] = s_out[qi] * ms + 1.0f;
++                    sa[qi] = ms;
++                    w[qi] = 1.0f;
++                } else {
++                    float vs = expf(sv - m_out[qi]);
++                    s_out[qi] += vs;
++                    sa[qi] = 1.0f;
++                    w[qi] = vs;
++                }
++            }
++        }
++        const __fp16 * vv = (const __fp16 *) (v_base + ik1 * nbv1);
++        if (precision_mode == 2) {
++            for (int qi = 0; qi < G; ++qi) {
++                float * a = acc_blk + qi * DV;
++                if (sa[qi] != 1.0f) ggml_vec_scale_f32((int) DV, a, sa[qi]);
++                ggml_vec_mad_f16_f32((int) DV, a, (const ggml_fp16_t *) vv, w[qi]);
++            }
++        } else {
++            for (int64_t d = 0; d < DV; d += 8) {
++                float16x8_t v8 = vld1q_f16(vv + d);
++                float32x4_t vlo = vcvt_f32_f16(vget_low_f16(v8));
++                float32x4_t vhi = vcvt_f32_f16(vget_high_f16(v8));
++                for (int qi = 0; qi < G; ++qi) {
++                    float * ap = acc_blk + qi * DV + d;
++                    float32x4_t alo = vld1q_f32(ap);
++                    float32x4_t ahi = vld1q_f32(ap + 4);
++                    alo = vfmaq_n_f32(vmulq_n_f32(alo, sa[qi]), vlo, w[qi]);
++                    ahi = vfmaq_n_f32(vmulq_n_f32(ahi, sa[qi]), vhi, w[qi]);
++                    vst1q_f32(ap, alo);
++                    vst1q_f32(ap + 4, ahi);
++                }
++            }
++        }
++    }
++}
++#endif
++
++static void ggml_compute_forward_flash_attn_ext_f16_decode_fused_chunk(
++        const ggml_compute_params * params,
++        ggml_tensor * dst,
++        int64_t ic_start, int64_t ic_end,
++        float * partials, int64_t partial_stride) {
++
++    const ggml_tensor * q    = dst->src[0];
++    const ggml_tensor * k    = dst->src[1];
++    const ggml_tensor * v    = dst->src[2];
++    const ggml_tensor * mask = dst->src[3];
++
++    GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
++    GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
++    GGML_TENSOR_LOCALS(int64_t, nek, k,   ne)
++    GGML_TENSOR_LOCALS(size_t,  nbk, k,   nb)
++    GGML_TENSOR_LOCALS(int64_t, nev, v,   ne)
++    GGML_TENSOR_LOCALS(size_t,  nbv, v,   nb)
++
++    const int64_t DK = nek0;
++    const int64_t DV = nev0;
++    const int64_t rk = neq2 / nek2;
++    float scale = 1.0f;
++    memcpy(&scale, (float *) dst->op_params + 0, sizeof(float));
++
++    const char * q_data = (const char *) q->data;
++    const char * k_data = (const char *) k->data;
++    const char * v_data = (const char *) v->data;
++
++    float acc_blk [4 * 256];
++    float m_blk[4], s_blk[4];
++
++    const bool force_g1 = getenv("GGML_FA_FUSED_G1") != nullptr;
++    for (int64_t kh = 0; kh < nek2; ++kh) {
++        int64_t off = 0;
++        while (off < rk) {
++            int64_t rem = force_g1 ? 1 : (rk - off);
++            const int64_t h0 = kh * rk + off;
++            const ggml_fp16_t * mrow = mask
++                ? (const ggml_fp16_t *) ((const char *) mask->data + (h0 % mask->ne[2]) * mask->nb[2])
++                : nullptr;
++            const char * k_base = k_data + kh * nbk2;
++            const char * v_base = v_data + kh * nbv2;
++            if (rem >= 4) {
++                ggml_fa_decode_fused_block_f16<4>(
++                    q_data + h0 * nbq2, nbq2, k_base, nbk1, v_base, nbv1,
++                    DK, DV, ic_start, ic_end, mrow, nullptr, g_fa_fused_precision,
++                    scale, m_blk, s_blk, acc_blk);
++                for (int qi = 0; qi < 4; ++qi) {
++                    float * partial = partials + (h0 + qi) * partial_stride;
++                    partial[0] = m_blk[qi];
++                    partial[1] = s_blk[qi];
++                    memcpy(partial + 2, acc_blk + qi * DV, (size_t) DV * sizeof(float));
++                }
++                off += 4;
++            } else if (rem >= 2) {
++                ggml_fa_decode_fused_block_f16<2>(
++                    q_data + h0 * nbq2, nbq2, k_base, nbk1, v_base, nbv1,
++                    DK, DV, ic_start, ic_end, mrow, nullptr, g_fa_fused_precision,
++                    scale, m_blk, s_blk, acc_blk);
++                for (int qi = 0; qi < 2; ++qi) {
++                    float * partial = partials + (h0 + qi) * partial_stride;
++                    partial[0] = m_blk[qi];
++                    partial[1] = s_blk[qi];
++                    memcpy(partial + 2, acc_blk + qi * DV, (size_t) DV * sizeof(float));
++                }
++                off += 2;
++            } else {
++                ggml_fa_decode_fused_block_f16<1>(
++                    q_data + h0 * nbq2, nbq2, k_base, nbk1, v_base, nbv1,
++                    DK, DV, ic_start, ic_end, mrow, nullptr, g_fa_fused_precision,
++                    scale, m_blk, s_blk, acc_blk);
++                float * partial = partials + h0 * partial_stride;
++                partial[0] = m_blk[0];
++                partial[1] = s_blk[0];
++                memcpy(partial + 2, acc_blk, (size_t) DV * sizeof(float));
++                off += 1;
++            }
++        }
++    }
++}
++
++
++#if defined(__ARM_NEON)
++// Multi-token / multi-sequence decode fused GQA path: each task handles one
++// (query token, KV head, Q-head subgroup); no KV split, direct output write.
++static void ggml_compute_forward_flash_attn_ext_f16_decode_multi_fused(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++
++    const ggml_tensor * q    = dst->src[0];
++    const ggml_tensor * k    = dst->src[1];
++    const ggml_tensor * v    = dst->src[2];
++    const ggml_tensor * mask = dst->src[3];
++
++    GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
++    GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
++    GGML_TENSOR_LOCALS(int64_t, nek, k,   ne)
++    GGML_TENSOR_LOCALS(size_t,  nbk, k,   nb)
++    GGML_TENSOR_LOCALS(int64_t, nev, v,   ne)
++    GGML_TENSOR_LOCALS(size_t,  nbv, v,   nb)
++    GGML_TENSOR_LOCALS(int64_t, ne,  dst, ne)
++    GGML_TENSOR_LOCALS(size_t,  nb,  dst, nb)
++
++    const int64_t DK = nek0, DV = nev0;
++    const int64_t N = neq1;
++    const int64_t n_q_heads = neq2;
++    const int64_t n_kh = nek2;
++    const int64_t rk = n_q_heads / n_kh;
++    float scale = 1.0f;
++    memcpy(&scale, (float *) dst->op_params + 0, sizeof(float));
++
++    const ggml_tensor * kv_rows = dst->src[5];
++    const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
++    const int32_t * rows = kv_rows
++        ? (const int32_t *) ((const char *) kv_rows->data)
++        : nullptr;
++
++    const int ith = params->ith, nth = params->nth;
++    // pick largest subgroup g <= rk so that N * KH * (rk/g) >= nth
++    int g = (int) rk;
++    if (N * n_kh * (rk / g) < nth) {
++        if (rk % 2 == 0 && N * n_kh * (rk / 2) >= nth) g = 2;
++        else g = 1;
++    }
++    if (g > 4) g = 4; // rk <= 4 guard in caller
++    const int subs = (int) (rk / g);
++    const int n_tasks = (int) (N * n_kh * subs);
++
++    const char * q_data = (const char *) q->data;
++    const char * k_data = (const char *) k->data;
++    const char * v_data = (const char *) v->data;
++    float acc_blk[4 * 256];
++    float m_blk[4], s_blk[4];
++
++    for (int task = ith; task < n_tasks; task += nth) {
++        const int qsub = task % subs;
++        const int rem = task / subs;
++        const int kh = rem % (int) n_kh;
++        const int iq1 = rem / (int) n_kh;
++        const int64_t h0 = (int64_t) kh * rk + qsub * g;
++        const ggml_fp16_t * mrow = mask
++            ? (const ggml_fp16_t *) ((const char *) mask->data + (iq1 % mask->ne[1]) * mask->nb[1] + (h0 % mask->ne[2]) * mask->nb[2])
++            : nullptr;
++        const char * q_head0 = q_data + iq1 * nbq1 + h0 * nbq2;
++        const char * k_base = k_data + kh * nbk2;
++        const char * v_base = v_data + kh * nbv2;
++        if (g == 4) {
++            ggml_fa_decode_fused_block_f16<4>(q_head0, nbq2, k_base, nbk1, v_base, nbv1,
++                DK, DV, 0, n_kv_cols, mrow, rows, g_fa_fused_precision, scale, m_blk, s_blk, acc_blk);
++        } else if (g == 2) {
++            ggml_fa_decode_fused_block_f16<2>(q_head0, nbq2, k_base, nbk1, v_base, nbv1,
++                DK, DV, 0, n_kv_cols, mrow, rows, g_fa_fused_precision, scale, m_blk, s_blk, acc_blk);
++        } else {
++            ggml_fa_decode_fused_block_f16<1>(q_head0, nbq2, k_base, nbk1, v_base, nbv1,
++                DK, DV, 0, n_kv_cols, mrow, rows, g_fa_fused_precision, scale, m_blk, s_blk, acc_blk);
++        }
++        for (int qi = 0; qi < g; ++qi) {
++            const int64_t qh = h0 + qi;
++            float inv = s_blk[qi] > 0.0f ? 1.0f / s_blk[qi] : 0.0f;
++            float * outp = (float *) ((char *) dst->data + (iq1 * ne1 + qh) * nb1);
++            const float * accp = acc_blk + qi * DV;
++            for (int64_t d = 0; d < DV; ++d) outp[d] = accp[d] * inv;
++        }
++    }
++}
++
++
++#if defined(__ARM_NEON)
++// 2D tiled GQA fused block: G query heads x QT query tokens share each K/V load.
++// Used experimentally for phase-aware Prefill (token reuse) inside a single forward.
++template <int QT>
++static inline void ggml_fa_decode_fused_block_2d_g4_f16(
++        const char * q_base, size_t nbq1, size_t nbq2,
++        const char * k_base, size_t nbk1,
++        const char * v_base, size_t nbv1,
++        int64_t DK, int64_t DV,
++        int64_t ic_start, int64_t ic_end,
++        const ggml_fp16_t * mask_rows[QT], int n_valid,
++        const int32_t * rows, float scale,
++        float * m_out, float * s_out, float * acc_blk) {
++    const int nslots = QT * 4;
++    for (int i = 0; i < nslots; ++i) {
++        m_out[i] = -INFINITY;
++        s_out[i] = 0.0f;
++        memset(acc_blk + (size_t) i * DV, 0, (size_t) DV * sizeof(float));
++    }
++    for (int64_t ic = ic_start; ic < ic_end; ++ic) {
++        float mv[QT];
++        bool any = false;
++        for (int qt = 0; qt < QT; ++qt) {
++            if (qt >= n_valid) { mv[qt] = -INFINITY; continue; }
++            mv[qt] = mask_rows[qt] ? GGML_CPU_FP16_TO_FP32(mask_rows[qt][ic]) : 0.0f;
++            if (mv[qt] != -INFINITY) any = true;
++        }
++        if (!any) continue;
++        const int64_t ik1 = rows ? (int64_t) rows[ic] : ic;
++        if (ik1 < 0) continue;
++        float32x4_t dlo[QT][4], dhi[QT][4];
++        for (int qt = 0; qt < QT; ++qt) {
++            for (int g = 0; g < 4; ++g) {
++                dlo[qt][g] = vdupq_n_f32(0.0f);
++                dhi[qt][g] = vdupq_n_f32(0.0f);
++            }
++        }
++        const __fp16 * kk = (const __fp16 *) (k_base + ik1 * nbk1);
++        for (int64_t d = 0; d < DK; d += 8) {
++            float16x8_t k8 = vld1q_f16(kk + d);
++            float32x4_t klo = vcvt_f32_f16(vget_low_f16(k8));
++            float32x4_t khi = vcvt_f32_f16(vget_high_f16(k8));
++            for (int qt = 0; qt < QT; ++qt) {
++                if (qt >= n_valid || mv[qt] == -INFINITY) continue;
++                for (int g = 0; g < 4; ++g) {
++                    const float * qp = (const float *) (q_base + (size_t) qt * nbq1 + (size_t) g * nbq2) + d;
++                    dlo[qt][g] = vfmaq_f32(dlo[qt][g], vld1q_f32(qp), klo);
++                    dhi[qt][g] = vfmaq_f32(dhi[qt][g], vld1q_f32(qp + 4), khi);
++                }
++            }
++        }
++        float sa[QT][4], w[QT][4];
++        for (int qt = 0; qt < QT; ++qt) {
++            for (int g = 0; g < 4; ++g) {
++                sa[qt][g] = 1.0f; w[qt][g] = 0.0f;
++                if (qt >= n_valid || mv[qt] == -INFINITY) continue;
++                const int idx = qt * 4 + g;
++                float sv = vaddvq_f32(vaddq_f32(dlo[qt][g], dhi[qt][g])) * scale + mv[qt];
++                if (sv > m_out[idx]) {
++                    float ms = expf(m_out[idx] - sv);
++                    m_out[idx] = sv;
++                    s_out[idx] = s_out[idx] * ms + 1.0f;
++                    sa[qt][g] = ms; w[qt][g] = 1.0f;
++                } else {
++                    float vs = expf(sv - m_out[idx]);
++                    s_out[idx] += vs;
++                    w[qt][g] = vs;
++                }
++            }
++        }
++        const __fp16 * vv = (const __fp16 *) (v_base + ik1 * nbv1);
++        for (int64_t d = 0; d < DV; d += 8) {
++            float16x8_t v8 = vld1q_f16(vv + d);
++            float32x4_t vlo = vcvt_f32_f16(vget_low_f16(v8));
++            float32x4_t vhi = vcvt_f32_f16(vget_high_f16(v8));
++            for (int qt = 0; qt < QT; ++qt) {
++                if (qt >= n_valid || mv[qt] == -INFINITY) continue;
++                for (int g = 0; g < 4; ++g) {
++                    const int idx = qt * 4 + g;
++                    if (w[qt][g] == 0.0f) continue;
++                    float * ap = acc_blk + (size_t) idx * DV + d;
++                    float32x4_t alo = vld1q_f32(ap);
++                    float32x4_t ahi = vld1q_f32(ap + 4);
++                    alo = vfmaq_n_f32(vmulq_n_f32(alo, sa[qt][g]), vlo, w[qt][g]);
++                    ahi = vfmaq_n_f32(vmulq_n_f32(ahi, sa[qt][g]), vhi, w[qt][g]);
++                    vst1q_f32(ap, alo);
++                    vst1q_f32(ap + 4, ahi);
++                }
++            }
++        }
++    }
++}
++#endif
++
++#if defined(__ARM_NEON)
++static void ggml_compute_forward_flash_attn_ext_tiled(
++        const ggml_compute_params * params, ggml_tensor * dst, int ir0, int ir1);
++static int ggml_fa_make_groups(int rk, int gmax, int starts[8], int sizes[8]);
++static void ggml_compute_forward_flash_attn_ext_f16_decode_specialized(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * q    = dst->src[0];
++    const ggml_tensor * k    = dst->src[1];
++    const ggml_tensor * v    = dst->src[2];
++    const ggml_tensor * mask = dst->src[3];
++    const ggml_tensor * kv_rows = dst->src[5];
++    GGML_TENSOR_LOCALS(int64_t, neq, q, ne)
++    GGML_TENSOR_LOCALS(size_t, nbq, q, nb)
++    GGML_TENSOR_LOCALS(int64_t, nek, k, ne)
++    GGML_TENSOR_LOCALS(size_t, nbk, k, nb)
++    GGML_TENSOR_LOCALS(int64_t, nev, v, ne)
++    GGML_TENSOR_LOCALS(size_t, nbv, v, nb)
++    GGML_TENSOR_LOCALS(int64_t, ne, dst, ne)
++    GGML_TENSOR_LOCALS(size_t, nb, dst, nb)
++    const int64_t DK = nek0, DV = nev0;
++    const int64_t N = neq1, n_kh = nek2, rk = neq2 / n_kh;
++    const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
++    const int32_t * rows = kv_rows ? (const int32_t *) kv_rows->data : nullptr;
++    float scale = 1.0f;
++    memcpy(&scale, (float *) dst->op_params + 0, sizeof(float));
++    const int ith = params->ith, nth = params->nth;
++    const int P = std::min<int>((int) N, std::max<int>(0, g_fa_spec_n_prefill));
++    const int Dcnt = (int) (N - P);
++    const int p0 = g_fa_spec_decode_first ? Dcnt : 0;
++    const int d0 = g_fa_spec_decode_first ? 0 : P;
++    const int QT_max = g_fa_spec_q_tile;
++    const int ntiles = P > 0 ? (P + QT_max - 1) / QT_max : 0;
++    const int np = (int) (ntiles * n_kh);
++    const int nd = (int) (Dcnt * n_kh);
++    const char * q_data = (const char *) q->data;
++    const char * k_data = (const char *) k->data;
++    const char * v_data = (const char *) v->data;
++    float acc_blk[QT_max > 8 ? 8 : 8 * 4 * 256];
++    float m_blk[8 * 4], s_blk[8 * 4];
++    const int use_qt = QT_max <= 1 ? 1 : QT_max <= 2 ? 2 : QT_max <= 4 ? 4 : 8;
++
++    if (g_fa_spec_mode == 3 || g_fa_spec_mode == 4) {
++        const uint64_t spec_t0 = (ith == 0) ? ggml_fa_now_ns() : 0;
++        // prefill tokens use native tiled kernel; each head's tokens form a
++        // contiguous ir range [h*N+p0, h*N+p0+P) because ir = iq2*N + iq1.
++        for (int h = ith; h < (int) neq2; h += nth) {
++            ggml_compute_forward_flash_attn_ext_tiled(params, dst, (int) (h * N + p0), (int) (h * N + p0 + P));
++        }
++        if (g_fa_spec_mode == 3) {
++            ggml_barrier(params->threadpool);
++        }
++        const uint64_t spec_t1 = (ith == 0) ? ggml_fa_now_ns() : 0;
++        uint64_t spec_t2 = spec_t1;
++        if (Dcnt > 0) {
++            // decode tokens use fused GQA with KV-dimension splitting across the thread pool
++            int Sdec = 1;
++            if (Dcnt > 0) {
++                // Maximize KV chunks while keeping partials within the allocated
++                // [neq2 * nth] workspace: Dcnt * Sdec <= nth.
++                Sdec = std::max(1, nth / Dcnt);
++                if (Sdec > 4) Sdec = 4;
++                if (Sdec > 16) Sdec = 16;
++                if ((int64_t) Sdec > n_kv_cols) Sdec = (int) std::max<int64_t>(1, n_kv_cols);
++                static const int sdec_override = []() {
++                    const char * e = getenv("GGML_FA_SPEC_SDEC");
++                    return (e && e[0]) ? atoi(e) : 0;
++                }();
++                if (sdec_override > 0) {
++                    const int max_S = std::max(1, nth / std::max(1, Dcnt));
++                    Sdec = std::min(sdec_override, max_S);
++                    if (Sdec < 1) Sdec = 1;
++                }
++            }
++            float * partials = (float *) params->wdata + (size_t) nth * (DK + 2 * DV + CACHE_LINE_SIZE_F32);
++            const size_t partial_size = (size_t) (2 + DV);
++            int gstarts[8], gsizes[8];
++            const int nsub = ggml_fa_make_groups((int) rk, 4, gstarts, gsizes);
++            const int ntasks = Dcnt * (int) n_kh * Sdec;
++            for (int task = ith; task < ntasks; task += nth) {
++                int t = task;
++                const int c = t % Sdec; t /= Sdec;
++                const int kh = t % (int) n_kh;
++                const int tok = t / (int) n_kh;
++                const int64_t iq = (int64_t) d0 + tok;
++                const int64_t ic0 = (int64_t) ((long long) n_kv_cols * c / Sdec);
++                const int64_t ic1 = (int64_t) ((long long) n_kv_cols * (c + 1) / Sdec);
++                const ggml_fp16_t * mrow = mask
++                    ? (const ggml_fp16_t *) ((const char *) mask->data + iq * mask->nb[1])
++                    : nullptr;
++                const char * q_tok = q_data + iq * nbq1;
++                const char * k_base = k_data + kh * nbk2;
++                const char * v_base = v_data + kh * nbv2;
++                for (int sub = 0; sub < nsub; ++sub) {
++                    const int64_t h0 = (int64_t) kh * rk + gstarts[sub];
++                    const int gg = gsizes[sub];
++                    const char * q_head0 = q_tok + h0 * nbq2;
++                    if (gg == 4) {
++                        ggml_fa_decode_fused_block_f16<4>(q_head0, nbq2, k_base, nbk1, v_base, nbv1,
++                            DK, DV, ic0, ic1, mrow, rows, g_fa_fused_precision, scale, m_blk, s_blk, acc_blk);
++                    } else if (gg == 2) {
++                        ggml_fa_decode_fused_block_f16<2>(q_head0, nbq2, k_base, nbk1, v_base, nbv1,
++                            DK, DV, ic0, ic1, mrow, rows, g_fa_fused_precision, scale, m_blk, s_blk, acc_blk);
++                    } else {
++                        ggml_fa_decode_fused_block_f16<1>(q_head0, nbq2, k_base, nbk1, v_base, nbv1,
++                            DK, DV, ic0, ic1, mrow, rows, g_fa_fused_precision, scale, m_blk, s_blk, acc_blk);
++                    }
++                    for (int qi = 0; qi < gg; ++qi) {
++                        const int64_t qh = h0 + qi;
++                        float * partial = partials + (((size_t) (tok * neq2 + qh) * Sdec + c) * partial_size);
++                        partial[0] = m_blk[qi];
++                        partial[1] = s_blk[qi];
++                        memcpy(partial + 2, acc_blk + (size_t) qi * DV, (size_t) DV * sizeof(float));
++                    }
++                }
++            }
++            ggml_barrier(params->threadpool);
++            spec_t2 = (ith == 0) ? ggml_fa_now_ns() : 0;
++            const int n_rows = Dcnt * (int) neq2;
++            for (int row = ith; row < n_rows; row += nth) {
++                const int tok = row / (int) neq2;
++                const int64_t qh = row % neq2;
++                const int64_t iq = (int64_t) d0 + tok;
++                float Mf = -INFINITY;
++                float Sf = 0.0f;
++                float VKQ[256];
++                memset(VKQ, 0, (size_t) DV * sizeof(float));
++                for (int c = 0; c < Sdec; ++c) {
++                    const float * partial = partials + (((size_t) (tok * neq2 + qh) * Sdec + c) * partial_size);
++                    if (partial[1] == 0.0f) continue;
++                    const float Mn = fmaxf(Mf, partial[0]);
++                    const float so = expf(Mf - Mn);
++                    const float sn = expf(partial[0] - Mn);
++                    for (int64_t d = 0; d < DV; ++d) VKQ[d] = VKQ[d] * so + partial[2 + d] * sn;
++                    Sf = Sf * so + partial[1] * sn;
++                    Mf = Mn;
++                }
++                if (Sf != 0.0f) {
++                    const float inv = 1.0f / Sf;
++                    for (int64_t d = 0; d < DV; ++d) VKQ[d] *= inv;
++                }
++                float * outp = (float *) ((char *) dst->data + (iq * ne1 + qh) * nb1);
++                memcpy(outp, VKQ, (size_t) DV * sizeof(float));
++            }
++        }
++        if (ith == 0) {
++            const uint64_t spec_t3 = ggml_fa_now_ns();
++            g_fa_spec_phase_ns[0] += spec_t1 - spec_t0;
++            g_fa_spec_phase_ns[1] += spec_t2 - spec_t1;
++            g_fa_spec_phase_ns[2] += spec_t3 - spec_t2;
++        }
++        return;
++    }
++    auto do_prefill_task = [&](int task) {
++        const int tile = task / (int) n_kh;
++        const int kh = task % (int) n_kh;
++        const int64_t iq0 = (int64_t) p0 + (int64_t) tile * use_qt;
++        const int n_valid = (int) std::min<int64_t>(use_qt, P - (int64_t) tile * use_qt);
++        const int64_t h0 = (int64_t) kh * 4;
++        const ggml_fp16_t * mrows[8] = { nullptr };
++        for (int t = 0; t < n_valid; ++t) {
++            mrows[t] = mask
++                ? (const ggml_fp16_t *) ((const char *) mask->data + (iq0 + t) * mask->nb[1] + (h0 % mask->ne[2]) * mask->nb[2])
++                : nullptr;
++        }
++        const char * q_base = q_data + iq0 * nbq1 + h0 * nbq2;
++        const char * k_base = k_data + kh * nbk2;
++        const char * v_base = v_data + kh * nbv2;
++        if (use_qt == 8) {
++            ggml_fa_decode_fused_block_2d_g4_f16<8>(q_base, nbq1, nbq2, k_base, nbk1, v_base, nbv1,
++                DK, DV, 0, n_kv_cols, (const ggml_fp16_t **) mrows, n_valid, rows, scale, m_blk, s_blk, acc_blk);
++            for (int t = 0; t < n_valid; ++t) for (int g = 0; g < 4; ++g) {
++                const int idx = t * 4 + g;
++                const float inv = s_blk[idx] > 0.0f ? 1.0f / s_blk[idx] : 0.0f;
++                float * outp = (float *) ((char *) dst->data + ((iq0 + t) * ne1 + h0 + g) * nb1);
++                const float * ap = acc_blk + (size_t) idx * DV;
++                for (int64_t d = 0; d < DV; ++d) outp[d] = ap[d] * inv;
++            }
++        } else if (use_qt == 4) {
++            ggml_fa_decode_fused_block_2d_g4_f16<4>(q_base, nbq1, nbq2, k_base, nbk1, v_base, nbv1,
++                DK, DV, 0, n_kv_cols, (const ggml_fp16_t **) mrows, n_valid, rows, scale, m_blk, s_blk, acc_blk);
++            for (int t = 0; t < n_valid; ++t) for (int g = 0; g < 4; ++g) {
++                const int idx = t * 4 + g;
++                const float inv = s_blk[idx] > 0.0f ? 1.0f / s_blk[idx] : 0.0f;
++                float * outp = (float *) ((char *) dst->data + ((iq0 + t) * ne1 + h0 + g) * nb1);
++                const float * ap = acc_blk + (size_t) idx * DV;
++                for (int64_t d = 0; d < DV; ++d) outp[d] = ap[d] * inv;
++            }
++        } else if (use_qt == 2) {
++            ggml_fa_decode_fused_block_2d_g4_f16<2>(q_base, nbq1, nbq2, k_base, nbk1, v_base, nbv1,
++                DK, DV, 0, n_kv_cols, (const ggml_fp16_t **) mrows, n_valid, rows, scale, m_blk, s_blk, acc_blk);
++            for (int t = 0; t < n_valid; ++t) for (int g = 0; g < 4; ++g) {
++                const int idx = t * 4 + g;
++                const float inv = s_blk[idx] > 0.0f ? 1.0f / s_blk[idx] : 0.0f;
++                float * outp = (float *) ((char *) dst->data + ((iq0 + t) * ne1 + h0 + g) * nb1);
++                const float * ap = acc_blk + (size_t) idx * DV;
++                for (int64_t d = 0; d < DV; ++d) outp[d] = ap[d] * inv;
++            }
++        } else {
++            for (int t = 0; t < n_valid; ++t) {
++                const int64_t iq = iq0 + t;
++                const ggml_fp16_t * mrow = mrows[t];
++                const char * q_head0 = q_data + iq * nbq1 + h0 * nbq2;
++                ggml_fa_decode_fused_block_f16<4>(q_head0, nbq2, k_base, nbk1, v_base, nbv1,
++                    DK, DV, 0, n_kv_cols, mrow, rows, 0, scale, m_blk, s_blk, acc_blk);
++                for (int g = 0; g < 4; ++g) {
++                    const float inv = s_blk[g] > 0.0f ? 1.0f / s_blk[g] : 0.0f;
++                    float * outp = (float *) ((char *) dst->data + (iq * ne1 + h0 + g) * nb1);
++                    const float * ap = acc_blk + (size_t) g * DV;
++                    for (int64_t d = 0; d < DV; ++d) outp[d] = ap[d] * inv;
++                }
++            }
++        }
++    };
++    auto do_decode_task = [&](int task) {
++        const int tok = task / (int) n_kh;
++        const int kh = task % (int) n_kh;
++        const int64_t iq = (int64_t) d0 + tok;
++        const int64_t h0 = (int64_t) kh * 4;
++        const ggml_fp16_t * mrow = mask
++            ? (const ggml_fp16_t *) ((const char *) mask->data + iq * mask->nb[1] + (h0 % mask->ne[2]) * mask->nb[2])
++            : nullptr;
++        const char * q_head0 = q_data + iq * nbq1 + h0 * nbq2;
++        const char * k_base = k_data + kh * nbk2;
++        const char * v_base = v_data + kh * nbv2;
++        ggml_fa_decode_fused_block_f16<4>(q_head0, nbq2, k_base, nbk1, v_base, nbv1,
++            DK, DV, 0, n_kv_cols, mrow, rows, 0, scale, m_blk, s_blk, acc_blk);
++        for (int g = 0; g < 4; ++g) {
++            const float inv = s_blk[g] > 0.0f ? 1.0f / s_blk[g] : 0.0f;
++            float * outp = (float *) ((char *) dst->data + (iq * ne1 + h0 + g) * nb1);
++            const float * ap = acc_blk + (size_t) g * DV;
++            for (int64_t d = 0; d < DV; ++d) outp[d] = ap[d] * inv;
++        }
++    };
++    if (g_fa_spec_mode == 1) {
++        for (int t = ith; t < np; t += nth) do_prefill_task(t);
++        ggml_barrier(params->threadpool);
++        for (int t = ith; t < nd; t += nth) do_decode_task(t);
++    } else if (g_fa_spec_mode == 5) {
++        // fused/2D prefill followed by native-tiled decode (serial, single forward)
++        for (int t = ith; t < np; t += nth) do_prefill_task(t);
++        ggml_barrier(params->threadpool);
++        for (int h = ith; h < (int) neq2; h += nth) {
++            ggml_compute_forward_flash_attn_ext_tiled(params, dst, (int) (h * N + d0), (int) (h * N + d0 + Dcnt));
++        }
++    } else {
++        const int total = np + nd;
++        for (int t = ith; t < total; t += nth) {
++            if (t < np) do_prefill_task(t);
++            else do_decode_task(t - np);
++        }
++    }
++}
++#endif
++
++// General decode fast path: supports B streams (neq3 >= 1), unified kv_rows,
++// explicit GQA fusion granularity g and explicit KV chunk count S.
++// Partial layout: [stream][head][chunk][M, S, VKQ(DV)].
++static int ggml_fa_make_groups(int rk, int gmax, int starts[8], int sizes[8]) {
++    int n = 0, off = 0;
++    while (off < rk) {
++        int rem = rk - off;
++        int take = 1;
++        if (gmax >= 4 && rem >= 4) take = 4;
++        else if (gmax >= 2 && rem >= 2) take = 2;
++        starts[n] = off;
++        sizes[n] = take;
++        ++n;
++        off += take;
++    }
++    return n;
++}
++
++static void ggml_compute_forward_flash_attn_ext_f16_decode_fused_general(
++        const ggml_compute_params * params,
++        ggml_tensor * dst,
++        int chunks_req,
++        int g_req) {
++
++    const ggml_tensor * q     = dst->src[0];
++    const ggml_tensor * k     = dst->src[1];
++    const ggml_tensor * v     = dst->src[2];
++    const ggml_tensor * mask  = dst->src[3];
++    const ggml_tensor * kv_rows = dst->src[5];
++
++    GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
++    GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
++    GGML_TENSOR_LOCALS(int64_t, nek, k,   ne)
++    GGML_TENSOR_LOCALS(size_t,  nbk, k,   nb)
++    GGML_TENSOR_LOCALS(int64_t, nev, v,   ne)
++    GGML_TENSOR_LOCALS(size_t,  nbv, v,   nb)
++
++    const int64_t DK = nek0;
++    const int64_t DV = nev0;
++    const int64_t B = neq3;
++    const int64_t n_kh = nek2;
++    const int64_t rk = neq2 / n_kh;
++    const int64_t rk3 = neq3 / nek3;
++    const int64_t rv3 = neq3 / nev3;
++    const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
++    float scale = 1.0f;
++    memcpy(&scale, (float *) dst->op_params + 0, sizeof(float));
++
++    const int ith = params->ith;
++    const int nth = params->nth;
++    int nchunks = chunks_req > 0 ? chunks_req : nth;
++    if (nchunks < 1) nchunks = 1;
++    if (nchunks > 64) nchunks = 64;
++    if ((int64_t) nchunks > n_kv_cols && n_kv_cols > 0) nchunks = (int) n_kv_cols;
++
++    int gmax = g_req > 0 ? g_req : 4;
++    if (gmax > rk) gmax = (int) rk;
++    if (gmax < 1) gmax = 1;
++    int gstarts[8], gsizes[8];
++    const int nsub = ggml_fa_make_groups((int) rk, gmax, gstarts, gsizes);
++
++    const int64_t partial_size = 2 + DV;
++    float * partials_base = (float *) params->wdata + nth * (DK + 2*DV + CACHE_LINE_SIZE_F32);
++    float acc_blk[4 * 256];
++    float m_blk[4], s_blk[4];
++
++    const int64_t n_tasks = B * nchunks * n_kh * nsub;
++    const char * q_data = (const char *) q->data;
++    const char * k_data = (const char *) k->data;
++    const char * v_data = (const char *) v->data;
++
++    for (int64_t task = ith; task < n_tasks; task += nth) {
++        int64_t t = task;
++        const int sub = (int) (t % nsub); t /= nsub;
++        const int64_t kh = t % n_kh; t /= n_kh;
++        const int c = (int) (t % nchunks);
++        const int64_t s = t / nchunks;
++        const int64_t h0 = kh * rk + gstarts[sub];
++        const int gg = gsizes[sub];
++        const int64_t ic_start = (int64_t) ((long long) n_kv_cols * c / nchunks);
++        const int64_t ic_end   = (int64_t) ((long long) n_kv_cols * (c + 1) / nchunks);
++
++        const ggml_fp16_t * mrow = mask
++            ? (const ggml_fp16_t *) ((const char *) mask->data
++                + (s % mask->ne[3]) * mask->nb[3]
++                + ((h0 % mask->ne[2]) * mask->nb[2]))
++            : nullptr;
++        const int32_t * rows = kv_rows
++            ? (const int32_t *) ((const char *) kv_rows->data + s * kv_rows->nb[1])
++            : nullptr;
++        const int64_t ik3 = s / rk3;
++        const int64_t iv3 = s / rv3;
++        const char * k_base = k_data + ik3 * nbk3 + kh * nbk2;
++        const char * v_base = v_data + iv3 * nbv3 + kh * nbv2;
++        const char * q_head0 = q_data + s * nbq3 + h0 * nbq2;
++
++        if (gg == 4) {
++            ggml_fa_decode_fused_block_f16<4>(q_head0, nbq2, k_base, nbk1, v_base, nbv1,
++                DK, DV, ic_start, ic_end, mrow, rows, g_fa_fused_precision, scale, m_blk, s_blk, acc_blk);
++        } else if (gg == 2) {
++            ggml_fa_decode_fused_block_f16<2>(q_head0, nbq2, k_base, nbk1, v_base, nbv1,
++                DK, DV, ic_start, ic_end, mrow, rows, g_fa_fused_precision, scale, m_blk, s_blk, acc_blk);
++        } else {
++            ggml_fa_decode_fused_block_f16<1>(q_head0, nbq2, k_base, nbk1, v_base, nbv1,
++                DK, DV, ic_start, ic_end, mrow, rows, g_fa_fused_precision, scale, m_blk, s_blk, acc_blk);
++        }
++        for (int qi = 0; qi < gg; ++qi) {
++            const int64_t qh = h0 + qi;
++            float * partial = partials_base + (((s * neq2 + qh) * nchunks + c) * partial_size);
++            partial[0] = m_blk[qi];
++            partial[1] = s_blk[qi];
++            memcpy(partial + 2, acc_blk + qi * DV, (size_t) DV * sizeof(float));
++        }
++    }
++
++    ggml_barrier(params->threadpool);
++
++    const int64_t ne1 = dst->ne[1];
++    const int64_t ne2 = dst->ne[2];
++    const size_t  nb1 = dst->nb[1];
++    float * thread_wdata = (float *) params->wdata + ith * (DK + 2*DV + CACHE_LINE_SIZE_F32);
++    const int64_t n_rows = B * neq2;
++    for (int64_t row = ith; row < n_rows; row += nth) {
++        const int64_t s = row / neq2;
++        const int64_t qh = row % neq2;
++        float Mf = -INFINITY;
++        float Sf = 0.0f;
++        float * VKQ = thread_wdata;
++        memset(VKQ, 0, (size_t) DV * sizeof(float));
++        for (int c = 0; c < nchunks; ++c) {
++            const float * partial = partials_base + (((s * neq2 + qh) * nchunks + c) * partial_size);
++            if (partial[1] == 0.0f) continue;
++            const float Mn = fmaxf(Mf, partial[0]);
++            const float so = expf(Mf - Mn);
++            const float sn = expf(partial[0] - Mn);
++            for (int64_t d = 0; d < DV; ++d) {
++                VKQ[d] = VKQ[d] * so + partial[2 + d] * sn;
++            }
++            Sf = Sf * so + partial[1] * sn;
++            Mf = Mn;
++        }
++        if (Sf != 0.0f) {
++            const float inv = 1.0f / Sf;
++            for (int64_t d = 0; d < DV; ++d) VKQ[d] *= inv;
++        }
++        memcpy((char *) dst->data + (s * ne2 * ne1 + qh) * nb1, VKQ, (size_t) DV * sizeof(float));
++    }
++}
++#endif
++
++static void ggml_compute_forward_flash_attn_ext_f16_decode_gqa_chunk(
++        const ggml_compute_params * params,
++        ggml_tensor * dst,
++        int64_t ic_start, int64_t ic_end,
++        float * partials, int64_t partial_stride,
++        int in_g) {
++
++    const ggml_tensor * q     = dst->src[0];
++    const ggml_tensor * k     = dst->src[1];
++    const ggml_tensor * v     = dst->src[2];
++    const ggml_tensor * mask  = dst->src[3];
++    const ggml_tensor * sinks = dst->src[4];
++
++    GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
++    GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
++    GGML_TENSOR_LOCALS(int64_t, nek, k,   ne)
++    GGML_TENSOR_LOCALS(size_t,  nbk, k,   nb)
++    GGML_TENSOR_LOCALS(int64_t, nev, v,   ne)
++    GGML_TENSOR_LOCALS(size_t,  nbv, v,   nb)
++
++    const int64_t DK = nek0;
++    const int64_t DV = nev0;
++    const int64_t n_q_heads = neq2;
++    const int64_t rk = neq2 / nek2;
++    const int64_t rv = neq2 / nev2;
++    GGML_ASSERT(neq1 == 1 && neq3 == 1);
++    GGML_ASSERT(rk == rv);
++
++    float scale = 1.0f, max_bias = 0.0f, logit_softcap = 0.0f;
++    memcpy(&scale,         (float *) dst->op_params + 0, sizeof(float));
++    memcpy(&max_bias,      (float *) dst->op_params + 1, sizeof(float));
++    memcpy(&logit_softcap, (float *) dst->op_params + 2, sizeof(float));
++    if (logit_softcap != 0.0f) scale /= logit_softcap;
++
++    const uint32_t n_head = neq2;
++    const uint32_t n_head_log2 = 1u << (uint32_t) floor(log2(n_head));
++    const float m0 = powf(2.0f, -(max_bias) / n_head_log2);
++    const float m1 = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
++
++    ggml_type const k_vec_dot_type = ggml_get_type_traits_cpu(k->type)->vec_dot_type;
++    ggml_from_float_t const q_to_vec_dot = ggml_get_type_traits_cpu(k_vec_dot_type)->from_float;
++    ggml_vec_dot_t const kq_vec_dot = ggml_get_type_traits_cpu(k->type)->vec_dot;
++    ggml_to_float_t const v_to_float = ggml_get_type_traits(v->type)->to_float;
++
++    const int g = std::min<int>(std::max<int>(in_g < 0 ? (int) rk : in_g, 1), (int) rk);
++
++    float qbuf[8 * 256];
++    float acc[8 * 256];
++    float m_arr[8], s_arr[8];
++    float v32[256];
++    const int32_t * rows = nullptr; (void) rows;
++
++    for (int64_t kh = 0; kh < nek2; ++kh) {
++        for (int64_t h0 = kh * rk; h0 < (kh + 1) * rk; h0 += g) {
++            const int gg = (int) std::min<int64_t>(g, (kh + 1) * rk - h0);
++            float slope[8];
++            const ggml_fp16_t * mrow[8];
++            for (int qi = 0; qi < gg; ++qi) {
++                const int64_t qh = h0 + qi;
++                slope[qi] = (max_bias > 0.0f) ? (qh < (int64_t) n_head_log2 ? powf(m0, qh + 1) : powf(m1, 2*(qh - n_head_log2) + 1)) : 1.0f;
++                const float * pq = (const float *) ((const char *) q->data + qh * nbq2);
++                q_to_vec_dot(pq, qbuf + qi * DK, DK);
++                m_arr[qi] = -INFINITY;
++                s_arr[qi] = 0.0f;
++                memset(acc + qi * DV, 0, DV * sizeof(float));
++                mrow[qi] = mask ? (const ggml_fp16_t *)((const char *) mask->data + 0*mask->nb[1] + (qh % mask->ne[2])*mask->nb[2] + 0*mask->nb[3]) : nullptr;
++            }
++            for (int64_t ic = ic_start; ic < ic_end; ++ic) {
++                const float mv0 = mrow[0] ? slope[0] * GGML_CPU_FP16_TO_FP32(mrow[0][ic]) : 0.0f;
++                if (mv0 == -INFINITY) continue;
++                const char * k_data = (const char *) k->data + ic * nbk1 + kh * nbk2;
++                const char * v_data = (const char *) v->data + ic * nbv1 + kh * nbv2;
++                for (int qi = 0; qi < gg; ++qi) {
++                    float s;
++                    kq_vec_dot(DK, &s, 0, k_data, 0, qbuf + qi * DK, 0, 1);
++                    s = s * scale;
++                    if (logit_softcap != 0.0f) s = logit_softcap * tanhf(s);
++                    if (mrow[qi]) {
++                        const float mv = slope[qi] * GGML_CPU_FP16_TO_FP32(mrow[qi][ic]);
++                        if (mv == -INFINITY) continue;
++                        s += mv;
++                    }
++                    float * a = acc + qi * DV;
++                    if (s > m_arr[qi]) {
++                        const float ms = expf(m_arr[qi] - s);
++                        m_arr[qi] = s;
++                        ggml_vec_scale_f32(DV, a, ms);
++                        s_arr[qi] *= ms;
++                        s_arr[qi] += 1.0f;
++                        if (v->type == GGML_TYPE_F16) ggml_vec_mad_f16_f32(DV, a, (const ggml_fp16_t *) v_data, 1.0f);
++                        else { v_to_float(v_data, v32, DV); ggml_vec_mad_f32(DV, a, v32, 1.0f); }
++                    } else {
++                        const float vs = expf(s - m_arr[qi]);
++                        s_arr[qi] += vs;
++                        if (v->type == GGML_TYPE_F16) ggml_vec_mad_f16_f32(DV, a, (const ggml_fp16_t *) v_data, vs);
++                        else { v_to_float(v_data, v32, DV); ggml_vec_mad_f32(DV, a, v32, vs); }
++                    }
++                }
++            }
++            for (int qi = 0; qi < gg; ++qi) {
++                const int64_t qh = h0 + qi;
++                float * partial = partials + qh * partial_stride;
++                partial[0] = m_arr[qi];
++                partial[1] = s_arr[qi];
++                memcpy(partial + 2, acc + qi * DV, DV * sizeof(float));
++            }
++        }
++    }
++    // keep sinks semantics consistent with one_chunk: apply on first chunk
++    if (sinks && ic_start == 0) {
++        for (int64_t qh = 0; qh < n_q_heads; ++qh) {
++            float * partial = partials + qh * partial_stride;
++            float M = partial[0], S = partial[1];
++            float * VKQ = partial + 2;
++            const float s = ((float *)((char *) sinks->data))[qh];
++            if (s > M) {
++                const float ms = (M == -INFINITY) ? 0.0f : expf(M - s);
++                if (M != -INFINITY) ggml_vec_scale_f32(DV, VKQ, ms);
++                M = s; S *= ms; S += 1.0f;
++            } else {
++                S += expf(s - M);
++            }
++            partial[0] = M; partial[1] = S;
++        }
++    }
++}
++
+ static void ggml_compute_forward_flash_attn_ext_tiled(
+         const ggml_compute_params * params,
+         ggml_tensor * dst,
+@@ -9607,10 +10627,92 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+     const ggml_tensor * kv_rows = dst->src[5];
+     const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
+ 
++    float fa_max_bias_chk = 0.0f, fa_softcap_chk = 0.0f;
++    memcpy(&fa_max_bias_chk, (float *) dst->op_params + 1, sizeof(float));
++    memcpy(&fa_softcap_chk, (float *) dst->op_params + 2, sizeof(float));
++    const bool mask_bias_zero    = (fa_max_bias_chk == 0.0f);
++    const bool mask_softcap_zero = (fa_softcap_chk == 0.0f);
+     const bool kv_is_f32_or_f16 = (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16);
++    if (ith == 0 && getenv("GGML_FA_DEBUG_DIMS") && neq1 < 128) {
++        static int dbg_n = 0;
++        if (dbg_n < 24) {
++            dbg_n++;
++            fprintf(stderr, "FA_DIMS n_tokens(neq1)=%lld n_head(neq2)=%lld n_stream(neq3)=%lld n_kv(nek1)=%lld n_kh(nek2)=%lld k_ne3=%lld kv_rows=%p n_kv_cols=%lld ktype=%d nbq=%zu,%zu,%zu mask=%p ne=[%lld,%lld,%lld,%lld] nb=[%zu,%zu,%zu,%zu]\n",
++                (long long)neq1, (long long)neq2, (long long)neq3, (long long)nek1, (long long)nek2, (long long)nek3, (void*)kv_rows, (long long)n_kv_cols, (int)k->type, nbq1,nbq2,nbq3,(void*)dst->src[3],
++                dst->src[3]?(long long)dst->src[3]->ne[0]:-1LL,dst->src[3]?(long long)dst->src[3]->ne[1]:-1LL,dst->src[3]?(long long)dst->src[3]->ne[2]:-1LL,dst->src[3]?(long long)dst->src[3]->ne[3]:-1LL,
++                dst->src[3]?dst->src[3]->nb[0]:0,dst->src[3]?dst->src[3]->nb[1]:0,dst->src[3]?dst->src[3]->nb[2]:0,dst->src[3]?dst->src[3]->nb[3]:0);
++        }
++    }
++
+     const bool use_split_kv_path = !use_ref && !kv_rows && (neq1 == 1 && neq3 == 1) && kv_is_f32_or_f16 && (k->type == v->type) && q->type == GGML_TYPE_F32 && nek1 >= 512;
+ 
++    const int gqa_g_multi = ggml_fa_decode_gqa_group();
++    ggml_fa_init_env_shape();
++#if defined(__ARM_NEON)
++    const bool general_fused_ok =
++        !use_ref && gqa_g_multi == -2 && neq1 == 1 &&
++        q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
++        (neq2 / nek2) == (neq2 / nev2) && k->ne[2] == v->ne[2] &&
++        (neq2 / nek2) >= 1 && (neq2 / nek2) <= 8 && nek0 <= 256 && nev0 <= 256 &&
++        (nek0 % 8 == 0) && (nev0 % 8 == 0) &&
++        mask_bias_zero && mask_softcap_zero && dst->src[4] == nullptr &&
++        (dst->src[3] == nullptr || (dst->src[3]->ne[2] == 1));
++    const bool use_general_fused = general_fused_ok &&
++        (kv_rows != nullptr || neq3 > 1 || g_fa_fused_chunks > 0 || g_fa_fused_g_force > 0);
++#else
++    const bool use_general_fused = false;
++#endif
++    if (use_general_fused) {
++        if (ith == 0) g_fa_path_counts[2]++;
++        ggml_compute_forward_flash_attn_ext_f16_decode_fused_general(
++            params, dst, g_fa_fused_chunks, g_fa_fused_g_force);
++        return;
++    }
++#if defined(__ARM_NEON)
++    // Optional cap for reproducing the previous implementation boundary; 0 = no cap.
++    // Function-local static initialization is thread-safe since C++11.
++    static const int multi_fused_max_n = []() {
++        const char * e = getenv("GGML_FA_MULTI_MAX_N");
++        int v = (e && e[0]) ? atoi(e) : 0;
++        return v < 0 ? 0 : v;
++    }();
++    const bool multi_fused_ok =
++        !use_split_kv_path && neq3 == 1 && neq1 >= 2 &&
++        (multi_fused_max_n == 0 || neq1 <= multi_fused_max_n) &&
++        gqa_g_multi == -2 && q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
++        (neq2 / nek2) == (neq2 / nev2) && k->ne[2] == v->ne[2] &&
++        ((neq2 / nek2) <= 4 || ((g_fa_spec_mode == 3 || g_fa_spec_mode == 4) && (neq2 / nek2) <= 8)) &&
++        nek0 <= 256 && nev0 <= 256 && (nek0 % 8 == 0) && (nev0 % 8 == 0) &&
++        mask_bias_zero && mask_softcap_zero && dst->src[4] == nullptr &&
++        (kv_rows == nullptr || kv_rows->ne[1] == 1) &&
++        (dst->src[3] == nullptr || (dst->src[3]->ne[1] == neq1 && dst->src[3]->ne[2] == 1 && dst->src[3]->ne[3] == 1));
++#else
++    const bool multi_fused_ok = false;
++#endif
++    if (multi_fused_ok) {
++#if defined(__ARM_NEON)
++        const int64_t rk_spec = neq2 / nek2;
++        const bool spec_rk_ok = (g_fa_spec_mode == 3 || g_fa_spec_mode == 4) ? (rk_spec >= 1 && rk_spec <= 8) : (rk_spec == 4);
++        const bool prec_ok = (g_fa_spec_mode == 3 || g_fa_spec_mode == 4) ? (g_fa_fused_precision == 0 || g_fa_fused_precision == 2) : (g_fa_fused_precision == 0);
++        const bool spec_ok = g_fa_spec_mode != 0 && g_fa_spec_n_prefill > 0 && g_fa_spec_n_prefill < neq1 &&
++            prec_ok && spec_rk_ok && neq3 == 1 && nek0 <= 256 && nev0 <= 256 &&
++            g_fa_spec_q_tile <= 8 && dst->src[3] != nullptr;
++        if (spec_ok) {
++            if (ith == 0) { g_fa_path_counts[2]++; g_fa_spec_calls++; }
++            ggml_compute_forward_flash_attn_ext_f16_decode_specialized(params, dst);
++            return;
++        }
++#endif
++        if ((neq2 / nek2) <= 4) {
++            if (ith == 0) g_fa_path_counts[2]++;
++            ggml_compute_forward_flash_attn_ext_f16_decode_multi_fused(params, dst);
++            return;
++        }
++    }
++
+     if (use_split_kv_path) {
++        const bool fa_prof = (ith == 0 && getenv("GGML_OP_PROFILE") && getenv("GGML_OP_PROFILE")[0] != '0');
++        uint64_t fa_t0 = fa_prof ? ggml_fa_now_ns() : 0;
+         const int64_t chunk_size = (nek1 + nth - 1) / nth;
+ 
+         // Partials buffer layout: [q_head][kv_chunk][M, S, VKQ]
+@@ -9623,7 +10725,31 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+         const int64_t partial_stride = nth * partial_size;
+         float *       chunk_partials = partials_base + ith * partial_size;
+ 
+-        if (ic_start < nek1) {
++        const int gqa_g = ggml_fa_decode_gqa_group();
++        const int64_t rk_decode = neq2 / nek2;
++        const int64_t rv_decode = neq2 / nev2;
++        const bool fused_ok =
++#if defined(__ARM_NEON)
++            (gqa_g == -2) && q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
++            rk_decode == rv_decode && k->ne[2] == v->ne[2] &&
++            rk_decode <= 8 && nek0 <= 256 && nev0 <= 256 &&
++            (nek0 % 8 == 0) && (nev0 % 8 == 0) &&
++            mask_bias_zero && mask_softcap_zero && dst->src[4] == nullptr && (dst->src[3] == nullptr || dst->src[3]->ne[2] == 1);
++#else
++            false;
++#endif
++        const bool generic_ok = (gqa_g != 0) && (rk_decode == rv_decode) &&
++            rk_decode <= 8 && nek0 <= 256 && nev0 <= 256;
++        if (ic_start < nek1 && fused_ok) {
++            if (ith == 0) g_fa_path_counts[2]++;
++            ggml_compute_forward_flash_attn_ext_f16_decode_fused_chunk(
++                params, dst, ic_start, ic_end, chunk_partials, partial_stride);
++        } else if (ic_start < nek1 && generic_ok && q->type == GGML_TYPE_F32 && k->type == v->type) {
++            if (ith == 0) g_fa_path_counts[1]++;
++            ggml_compute_forward_flash_attn_ext_f16_decode_gqa_chunk(
++                params, dst, ic_start, ic_end, chunk_partials, partial_stride, gqa_g);
++        } else if (ic_start < nek1) {
++            if (ith == 0) g_fa_path_counts[0]++;
+             for (int64_t q_head = 0; q_head < neq2; q_head++) {
+                 ggml_compute_forward_flash_attn_ext_f16_one_chunk(
+                     params, dst, q_head, q_head + 1, ic_start, ic_end,
+@@ -9637,8 +10763,17 @@ static void ggml_compute_forward_flash_attn_ext_f16(
+             }
+         }
+ 
++        uint64_t fa_t1 = fa_prof ? ggml_fa_now_ns() : 0;
+         ggml_barrier(params->threadpool);
++        uint64_t fa_t2 = fa_prof ? ggml_fa_now_ns() : 0;
+         ggml_flash_attn_ext_reduce_partials(params, dst, nth, chunk_size);
++        if (fa_prof) {
++            uint64_t fa_t3 = ggml_fa_now_ns();
++            g_fa_compute_ns += fa_t1 - fa_t0;
++            g_fa_barrier_ns += fa_t2 - fa_t1;
++            g_fa_reduce_ns  += fa_t3 - fa_t2;
++            g_fa_calls      += 1;
++        }
+     } else {
+ 
+         // total rows in q
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 89f884e..3321dd7 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -27,14 +27,25 @@
+ #include <algorithm>
+ #include <cstddef>
+ #include <cinttypes>
++#include <cstdlib>
+ #include <deque>
+ #include <exception>
+ #include <memory>
++#include <mutex>
+ #include <filesystem>
+ #include <random>
++#include <tuple>
+ #include <utility>
+ #include <fstream>
+ 
++extern "C" void ggml_cpu_fa_get_path_counts(long long out[3]);
++extern "C" void ggml_cpu_fa_reset_path_counts(void);
++extern "C" void ggml_cpu_set_fa_specialized(int mode, int n_prefill, int q_tile);
++extern "C" void ggml_cpu_set_fa_specialized_order(int decode_first);
++extern "C" void ggml_cpu_set_fa_decode_gqa_mode(int mode);
++extern "C" void ggml_cpu_fa_spec_get_calls(long long * out);
++extern "C" void ggml_cpu_fa_spec_reset_calls(void);
++
+ // fix problem with std::min and std::max
+ #if defined(_WIN32)
+ #define WIN32_LEAN_AND_MEAN
+@@ -318,6 +329,12 @@ struct server_slot {
+     // used to determine the slot that has been used the longest
+     int64_t t_last_used = -1;
+ 
++    // prefill scheduling state, times in microseconds
++    int64_t t_prompt_wait_start = -1; // when the current prompt started waiting for prefill
++    int64_t t_prompt_last_add   = -1; // last step that added prompt tokens for this slot
++    int64_t t_last_decode       = -1; // when this slot last produced a decode token
++    double  t_last_gap_ms       = 0.0; // time between the last two decode tokens
++
+     // generation props
+     int32_t n_ctx   = 0;  // context size per slot
+     int32_t n_keep  = 0;
+@@ -376,6 +393,9 @@ struct server_slot {
+             return false;
+         }
+ 
++        SLT_INF(*this, "[KVRESTORE] op=save slot=%d tokens=%zu bytes=%zu ms=%.3f\n",
++                id, prompt.tokens.size(), cur_size_tgt, (ggml_time_us() - t_start) / 1000.0);
++
+         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+ 
+         return true;
+@@ -464,6 +484,10 @@ struct server_slot {
+         n_accepted_per_pos.clear();
+ 
+         n_predict_max = -1;
++        t_prompt_wait_start = -1;
++        t_prompt_last_add   = -1;
++        t_last_decode       = -1;
++        t_last_gap_ms       = 0.0;
+ 
+         llama_set_sampler(ctx_tgt, id, nullptr);
+ 
+@@ -565,6 +589,14 @@ struct server_slot {
+         return n_predict_max == -1 ? -1 : n_predict_max - (int32_t) stats.n_gen;
+     }
+ 
++    // tokens of the prompt that still need to be prefilled
++    int32_t n_prompt_remaining() const {
++        if (!task) {
++            return 0;
++        }
++        return std::max(0, task->n_tokens() - (int32_t) prompt.n_tokens());
++    }
++
+     bool has_budget() const {
+         return n_predict_max == -1 || n_remaining() > 0;
+     }
+@@ -1125,6 +1157,24 @@ private:
+     // slots / clients
+     std::vector<server_slot> slots;
+ 
++    // per-request trace, written as JSONL when LLAMA_SCHED_TRACE_FILE is set
++    std::mutex    trace_mutex;
++    std::ofstream trace_file;
++    bool          trace_file_opened = false;
++
++    // dynamic prefill budget state
++    int32_t sched_budget_cur   = 256; // current protected budget
++    double  sched_step_ms      = 0.0; // EWMA of a prompt+decode step
++    double  sched_floor_ms     = 0.0; // EWMA of a decode-only step
++    double  sched_gap_ewma     = 0.0; // EWMA of the active-decode gap
++    int32_t sched_over_count   = 0;   // consecutive gaps over SLO
++
++    // batch composition of the last pre_decode(), used by update_budget()
++    int32_t step_prompt_tokens = 0;
++    int32_t step_decode_tokens = 0;
++    int32_t step_gen_slots     = 0;
++    double  step_decode_gap_ms = 0.0;
++
+     int trace = 0;        // env: LLAMA_TRACE
+     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
+     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
+@@ -1233,6 +1283,8 @@ private:
+         params_base.n_outputs_max = output_limits.total;
+         params_base.n_outputs_max_per_seq = output_limits.per_seq;
+ 
++        sched_budget_cur = params_base.sched_prefill_budget > 0 ? params_base.sched_prefill_budget : 256;
++
+         const bool has_mmproj = !params.mmproj.path.empty();
+         const bool has_draft = params.speculative.has_dft();
+         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
+@@ -1570,6 +1622,9 @@ private:
+             };
+ 
+             slot.callback_on_reset = [this](const server_slot & slot) {
++                if (params_base.sched_trace) {
++                    trace_request(slot);
++                }
+                 // flush the generated token stats before reset()
+                 if (slot.stats.n_gen > 0) {
+                     metrics_on_prediction(slot);
+@@ -1833,7 +1888,14 @@ private:
+         slot.prompt_save(*prompt_cache);
+ 
+         if (!slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task))) {
+-            slot.prompt_clear();
++            // Keep the slot's own prompt when it is still a prefix of the new
++            // task. With --cache-idle-slots the slot may have just been saved
++            // and cleared; prompt_load() returns false when no cached entry is
++            // *strictly* better than the slot's own prompt, and the old code
++            // then cleared a perfectly reusable prefix, forcing a full recompute.
++            if (slot.prompt.tokens.get_common_prefix(task.tokens) == 0) {
++                slot.prompt_clear();
++            }
+         }
+ 
+         prompt_cache->update();
+@@ -3008,7 +3070,11 @@ private:
+                     }
+ 
+                     // the task is not deferred past this point
+-                    if (plan.update_cache && prompt_cache) {
++                    // An explicitly pinned slot (id_slot) skips the LCP/LRU planner and
++                    // therefore leaves plan.update_cache == false. If that slot is empty
++                    // (e.g. just cleared by --cache-idle-slots), it must still consult the
++                    // prompt cache or the request will silently recompute the whole prefix.
++                    if ((plan.update_cache || slot->prompt.tokens.empty()) && prompt_cache) {
+                         update_prompt_cache(*slot, task);
+                     }
+ 
+@@ -3396,6 +3462,56 @@ private:
+         }
+     }
+ 
++    void iterate_prompt_slots(std::function<void(server_slot &)> callback) {
++        if (params_base.sched_policy != "srpt" || mctx) {
++            iterate(slots, callback);
++            return;
++        }
++
++        std::vector<server_slot *> order;
++        std::vector<server_slot *> children;
++
++        order.reserve(slots.size());
++        children.reserve(slots.size());
++
++        for (auto & slot : slots) {
++            if (!slot.is_processing()) {
++                continue;
++            }
++            if (slot.task->is_child()) {
++                children.push_back(&slot);
++            } else {
++                order.push_back(&slot);
++            }
++        }
++
++        const int64_t now = ggml_time_us();
++
++        auto key = [&](const server_slot * slot) {
++            const int32_t remaining = slot->n_prompt_remaining();
++
++            // age since the last time this prompt got a chunk, not since it first
++            // waited: otherwise a long prefill stays "aged" forever and starves
++            // every shorter prompt that arrives later
++            const int64_t t_last = slot->t_prompt_last_add >= 0
++                ? slot->t_prompt_last_add
++                : slot->t_prompt_wait_start;
++            const int64_t wait_us = t_last >= 0 ? now - t_last : 0;
++            const bool aged = params_base.sched_aging_ms > 0 &&
++                wait_us > (int64_t) params_base.sched_aging_ms * 1000;
++
++            // aged prompts first, then shortest remaining prefill first
++            return std::make_tuple(aged ? 0 : 1, aged ? -wait_us : (int64_t) remaining, slot->id);
++        };
++
++        std::stable_sort(order.begin(), order.end(), [&](const server_slot * a, const server_slot * b) {
++            return key(a) < key(b);
++        });
++
++        iterate(order, callback);
++        iterate(children, callback);
++    }
++
+     void abort_all_slots(const std::string & reason) {
+         for (auto & slot : slots) {
+             if (slot.is_processing()) {
+@@ -3497,6 +3613,109 @@ private:
+         return false;
+     }
+ 
++    void trace_request(const server_slot & slot) {
++        if (!slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION) {
++            return;
++        }
++
++        const int64_t now       = ggml_time_us();
++        const int64_t t_created = slot.task->t_created > 0 ? slot.task->t_created : now;
++        const int64_t t_start   = slot.stats.t_start      > 0 ? slot.stats.t_start   : now;
++        const int64_t t_first   = slot.stats.t_prompt_last > 0 ? slot.stats.t_prompt_last : now;
++
++        json j = {
++            { "event",              "request" },
++            { "id_task",            slot.task->id },
++            { "id_slot",            slot.id },
++            { "program_id",         slot.task->program_id },
++            { "priority",           slot.task->priority },
++            { "tool_wait_ms",       slot.task->tool_wait_ms },
++            { "n_prompt",           slot.task->n_tokens() },
++            { "n_prompt_cached",    slot.stats.n_prompt_cached },
++            { "n_prompt_processed", slot.stats.n_prompt_processed },
++            { "n_gen",              slot.stats.n_gen },
++            { "admit_wait_ms",      (t_start - t_created) / 1000.0 },
++            { "prefill_ms",         (t_first - t_start) / 1000.0 },
++            { "ttft_ms",            (t_first - t_created) / 1000.0 },
++            { "gen_ms",             (now - t_first) / 1000.0 },
++            { "total_ms",           (now - t_created) / 1000.0 },
++        };
++
++        std::lock_guard<std::mutex> lock(trace_mutex);
++
++        if (!trace_file_opened) {
++            const char * path = getenv("LLAMA_SCHED_TRACE_FILE");
++            if (path && path[0]) {
++                trace_file.open(path, std::ios::app);
++            }
++            trace_file_opened = true;
++        }
++
++        if (trace_file.is_open()) {
++            trace_file << j.dump() << "\n";
++            trace_file.flush();
++        } else {
++            SRV_INF("[AGENTREQ] %s\n", j.dump().c_str());
++        }
++    }
++
++    void update_budget(int64_t t_start_us, int32_t n_prompt, int32_t n_decode, int32_t n_gen, double gap_ms) {
++        if (params_base.sched_budget_slo_ms <= 0) {
++            return;
++        }
++
++        const double step_ms = (ggml_time_us() - t_start_us) / 1000.0;
++
++        if (n_decode > 0 && n_prompt == 0) {
++            // decode-only step, keep the platform floor for diagnostics
++            sched_floor_ms = sched_floor_ms <= 0.0 ? step_ms : 0.8*sched_floor_ms + 0.2*step_ms;
++            return;
++        }
++
++        if (n_prompt <= 0 || n_decode <= 0 || n_gen <= 0) {
++            return;
++        }
++
++        if (gap_ms <= 0.0) {
++            gap_ms = step_ms;
++        }
++
++        sched_step_ms = sched_step_ms <= 0.0 ? step_ms : 0.7*sched_step_ms + 0.3*step_ms;
++        sched_gap_ewma = sched_gap_ewma <= 0.0 ? gap_ms : 0.7*sched_gap_ewma + 0.3*gap_ms;
++
++        if (gap_ms > params_base.sched_budget_slo_ms) {
++            sched_over_count++;
++        } else {
++            sched_over_count = 0;
++        }
++
++        const double slo = (double) params_base.sched_budget_slo_ms;
++
++        // gated AIMD on the decode gap: cold-start spikes must not shrink the
++        // budget, so require 4 consecutive violations before decreasing; recover
++        // quickly when the latest gap has headroom
++        double target = sched_budget_cur;
++        if (sched_over_count >= 4) {
++            target = sched_budget_cur * (0.9 * slo / std::max(gap_ms, 1.0));
++        } else if (gap_ms < 0.6 * slo) {
++            target = sched_budget_cur + std::max(16.0, 0.25 * sched_budget_cur);
++        }
++
++        const int32_t bmin = std::max(1, params_base.sched_budget_min);
++        const int32_t bmax = std::max(bmin, params_base.sched_budget_max > 0
++            ? params_base.sched_budget_max
++            : (int32_t) llama_n_batch(ctx_tgt));
++
++        const int32_t target_i = std::clamp((int32_t) target, bmin, bmax);
++        sched_budget_cur = target_i;
++
++        if (params_base.sched_trace) {
++            SRV_INF("[AGENTBUDGET] step_ms=%.1f gap_ms=%.1f gap_ewma=%.1f over=%d floor_ms=%.1f slo=%d prompt=%d decode=%d gen=%d target=%d budget=%d\n",
++                    step_ms, gap_ms, sched_gap_ewma, sched_over_count, sched_floor_ms, params_base.sched_budget_slo_ms,
++                    n_prompt, n_decode, n_gen, target_i, sched_budget_cur);
++        }
++    }
++
+     void update_slots() {
+ #ifdef DEBUG_TIMINGS
+         static int64_t t_prev = 0;
+@@ -3539,6 +3758,8 @@ private:
+             }
+         }
+ 
++        const int64_t t_step_start = ggml_time_us();
++
+         try {
+             scoped_timer t(t_pre_decode, n_pre_decode);
+             pre_decode();
+@@ -3587,8 +3808,13 @@ private:
+             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
+         }
+ 
++        const int32_t n_step_prompt = step_prompt_tokens;
++        const int32_t n_step_decode = step_decode_tokens;
++        const int32_t n_step_gen    = step_gen_slots;
++
+         int32_t off_next = 0;
+         int32_t n_batch = llama_n_batch(ctx_tgt);
++        if (params_base.sched_trace) { ggml_cpu_fa_reset_path_counts(); ggml_cpu_fa_spec_reset_calls(); }
+         for (int32_t off = 0; off < batch.size(); off = off_next) {
+             const int32_t n_tokens = std::min(n_batch, batch.size() - off);
+             try {
+@@ -3596,7 +3822,42 @@ private:
+                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
+ 
+                 batch.render(off, n_tokens);
++                // experimental phase-aware single-forward specialization (E3):
++                // server batch order is all decode tokens first, then all prompt tokens.
++                static const int spec_env_mode = []() {
++                    const char * e = getenv("GGML_FA_SPECIALIZED");
++                    if (!e || !e[0]) return 0;
++                    if (strcmp(e, "us") == 0) return 3;
++                    if (strcmp(e, "usp") == 0) return 4;
++                    if (strcmp(e, "ufn") == 0) return 5;
++                    return 0;
++                }();
++                if (spec_env_mode != 0) {
++                    int n_p = 0, n_d = 0; bool seen_p = false, dec_first = true;
++                    for (int i = off; i < off + n_tokens; ++i) {
++                        if (batch.tokens[i].is_prompt) { n_p++; seen_p = true; }
++                        else { n_d++; if (seen_p) dec_first = false; }
++                    }
++                    if (n_p > 0 && n_d > 0 && dec_first && n_tokens <= (int) llama_n_ubatch(ctx_tgt)) {
++                        ggml_cpu_set_fa_decode_gqa_mode(2);
++                        ggml_cpu_set_fa_specialized(spec_env_mode, n_p, 4);
++                        ggml_cpu_set_fa_specialized_order(1);
++                    } else {
++                        ggml_cpu_set_fa_specialized(0, 0, 0);
++                    }
++                }
+                 bool ok = decode(n_batch, off);
++                if (spec_env_mode != 0) ggml_cpu_set_fa_specialized(0, 0, 0);
++                if (params_base.sched_trace && ok) {
++                    long long pc[3] = {0,0,0};
++                    long long sc = 0;
++                    ggml_cpu_fa_get_path_counts(pc);
++                    ggml_cpu_fa_spec_get_calls(&sc);
++                    SRV_INF("[AGENTSTEP] step_prompt=%d step_decode=%d batch_tokens=%d ubatch_cfg=%u n_tokens_arg=%d off=%d paths=%lld,%lld,%lld spec=%lld\n",
++                            n_step_prompt, n_step_decode, (int) batch.size(), (unsigned) llama_n_ubatch(ctx_tgt), n_tokens, off, pc[0], pc[1], pc[2], sc);
++                    ggml_cpu_fa_reset_path_counts();
++                    ggml_cpu_fa_spec_reset_calls();
++                }
+ #ifdef DEBUG_TIMINGS
+                 llama_synchronize(ctx_tgt);
+ #endif
+@@ -3626,6 +3887,8 @@ private:
+                 break; // stop any further processing
+             }
+         }
++
++        update_budget(t_step_start, n_step_prompt, n_step_decode, n_step_gen, step_decode_gap_ms);
+     }
+ 
+     // realtime conversations (SERVER_TASK_TYPE_REALTIME) drive their own decode loop, see server_realtime_slot
+@@ -3932,6 +4195,28 @@ private:
+         int32_t n_batch  = llama_n_batch(ctx_tgt);
+         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+ 
++        // prompt tokens added in this step, across all slots
++        int32_t n_prompt_added = 0;
++
++        int32_t n_step_gen = 0;
++        double  max_gap_ms = 0.0;
++        for (auto & slot : slots) {
++            if (slot.state == SLOT_STATE_GENERATING) {
++                n_step_gen++;
++                if (slot.t_last_gap_ms > max_gap_ms) {
++                    max_gap_ms = slot.t_last_gap_ms;
++                }
++            }
++        }
++        step_decode_gap_ms = max_gap_ms;
++
++        // 0 or negative means only the n_batch limit applies
++        const int32_t n_prompt_budget = params_base.sched_budget_slo_ms > 0
++            ? (n_step_gen > 0
++                ? sched_budget_cur
++                : (params_base.sched_budget_max > 0 ? params_base.sched_budget_max : n_batch))
++            : (params_base.sched_prefill_budget > 0 ? params_base.sched_prefill_budget : 0);
++
+         auto & alora_scale       = batch.alora_scale;
+         auto & alora_disabled_id = batch.alora_disabled_id;
+ 
+@@ -3939,7 +4224,7 @@ private:
+         if (params_base.cont_batching || batch.size() == 0) {
+             bool add_ok = true; // false means the batch is full, skip remaining slots
+ 
+-            iterate(slots, [&](server_slot & slot) {
++            iterate_prompt_slots([&](server_slot & slot) {
+                 if (!add_ok || batch.size() >= n_batch) {
+                     return; // batch is full, skip remaining slots
+                 }
+@@ -3978,6 +4263,10 @@ private:
+ 
+                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
+ 
++                        if (slot.t_prompt_wait_start < 0) {
++                            slot.t_prompt_wait_start = ggml_time_us();
++                        }
++
+                         SLT_TRC(slot, "new prompt, n_ctx_slot = %d, n_keep = %d, task.n_tokens = %d\n",
+                                 slot.n_ctx, slot.task->params.n_keep, slot.task->n_tokens());
+ 
+@@ -4398,8 +4687,20 @@ private:
+ 
+                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+ 
++                    // cap a cold (uncached) prompt per slot so a new session does
++                    // not take a full budget_max chunk while others decode
++                    int32_t slot_budget = n_prompt_budget;
++                    if (params_base.sched_budget_cold > 0 && slot.stats.n_prompt_cached == 0) {
++                        slot_budget = slot_budget <= 0
++                            ? params_base.sched_budget_cold
++                            : std::min(slot_budget, params_base.sched_budget_cold);
++                    }
++
+                     // add prompt tokens for processing in the current batch
+-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
++                    while (slot.prompt.n_tokens() < slot.task->n_tokens() &&
++                           batch.size() < n_batch &&
++                           (n_prompt_budget <= 0 || n_prompt_added < n_prompt_budget) &&
++                           (slot_budget <= 0 || (int32_t) (batch.size() - n_tokens_prev) < slot_budget)) {
+                         // get next token to process
+                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
+                         if (cur_tok == LLAMA_TOKEN_NULL) {
+@@ -4439,6 +4740,7 @@ private:
+                             batch.set_decision_group(batch.size() - 1, slot.task->decision.group[slot.prompt.n_tokens()]);
+                         }
+                         slot.prompt.tokens.push_back(cur_tok);
++                        n_prompt_added++;
+ 
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+@@ -4475,6 +4777,20 @@ private:
+                     // the number of tokens added to the batch for the current slot
+                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
+ 
++                    if (n_tokens_cur > 0) {
++                        slot.t_prompt_last_add = ggml_time_us();
++                    }
++
++                    if (params_base.sched_trace && n_tokens_cur > 0) {
++                        const double wait_ms = slot.t_prompt_wait_start >= 0
++                            ? (ggml_time_us() - slot.t_prompt_wait_start) / 1000.0
++                            : 0.0;
++
++                        SLT_INF(slot, "[AGENTSCHED] event=prefill slot=%d added=%d remaining=%d wait_ms=%.1f batch=%d n_batch=%d budget=%d\n",
++                                slot.id, (int) n_tokens_cur, slot.n_prompt_remaining(), wait_ms,
++                                batch.size(), n_batch, n_prompt_budget);
++                    }
++
+                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
+ 
+                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+@@ -4486,6 +4802,15 @@ private:
+                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
+                         slot.state = SLOT_STATE_DONE_PROMPT;
+ 
++                        if (params_base.sched_trace) {
++                            const double wait_ms = slot.t_prompt_wait_start >= 0
++                                ? (ggml_time_us() - slot.t_prompt_wait_start) / 1000.0
++                                : 0.0;
++
++                            SLT_INF(slot, "[AGENTSCHED] event=prefill_done slot=%d tokens=%d cached=%d wait_total_ms=%.1f\n",
++                                    slot.id, slot.task->n_tokens(), (int) slot.stats.n_prompt_cached, wait_ms);
++                        }
++
+                         GGML_ASSERT(batch.size() > 0);
+ 
+                         // extract the logits only for the last token
+@@ -4539,6 +4864,10 @@ private:
+                 }
+             });
+         }
++
++        step_prompt_tokens = n_prompt_added;
++        step_decode_tokens = batch.size() - n_prompt_added;
++        step_gen_slots     = n_step_gen;
+     }
+ 
+     // see https://github.com/ggml-org/llama.cpp/pull/29969
+@@ -4834,6 +5163,11 @@ private:
+ 
+             slot.stats.n_gen += 1;
+ 
++            if (slot.t_last_decode > 0) {
++                slot.t_last_gap_ms = (t_now - slot.t_last_decode) / 1000.0;
++            }
++            slot.t_last_decode = t_now;
++
+             if (slot.stats.n_gen == 1) {
+                 slot.stats.update_prompt_last();
+                 slot.t_print_last = t_now;
+@@ -4996,6 +5330,11 @@ private:
+ 
+                 slot.stats.n_gen += 1;
+ 
++                if (slot.t_last_decode > 0) {
++                    slot.t_last_gap_ms = (ggml_time_us() - slot.t_last_decode) / 1000.0;
++                }
++                slot.t_last_decode = ggml_time_us();
++
+                 if (!process_token(result, slot)) {
+                     slot.print_timings();
+                     send_final_response(slot);
+@@ -5279,6 +5618,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+     auto & rd = res->rd;
+     auto & params = this->params;
+ 
++    const int64_t t_request = ggml_time_us();
++
+     res->set_req(&req); // will also set spipe if needed
+ 
+     if (!ctx_server.has_cap_chat()) {
+@@ -5333,6 +5674,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+             task.apply_chat_session(chat_session);
+ 
+             task.id_slot = json_value(data, "id_slot", -1);
++
++            task.t_created    = t_request;
++            task.priority     = std::clamp(json_value(data, "agent_priority", 0), -100, 100);
++            task.tool_wait_ms = json_value(data, "tool_wait_ms", -1);
++            task.program_id   = json_value(data, "program_id", std::string());
+             sse_ping_interval = task.params.sse_ping_interval;
+ 
+             // OAI-compat
+diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+index 75daebb..106a406 100644
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -90,20 +90,27 @@ int server_queue::get_new_id() {
+ void server_queue::pop_deferred_task(int id_slot) {
+     std::unique_lock<std::mutex> lock(mutex_tasks);
+     if (!queue_tasks_deferred.empty()) {
+-        // try to find a task that uses the specified slot
+-        bool found = false;
++        // pick the highest-priority task that can run on this slot
++        auto best = queue_tasks_deferred.end();
+         for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
+-            if (it->id_slot == id_slot) {
+-                QUE_DBG("pop deferred task (use slot %d), id_task = %d\n", id_slot, it->id);
+-                queue_tasks.emplace_front(std::move(*it));
+-                queue_tasks_deferred.erase(it);
+-                found = true;
+-                break;
++            if (it->id_slot != -1 && it->id_slot != id_slot) {
++                continue;
++            }
++            if (best == queue_tasks_deferred.end() ||
++                it->priority > best->priority ||
++                (it->priority == best->priority && it->id_slot == id_slot && best->id_slot != id_slot)) {
++                best = it;
+             }
+         }
+-        // if not tasks found using the slot, just pop the first deferred task (default behavior)
+-        if (!found) {
+-            QUE_DBG("pop deferred task, id_task = %d\n", queue_tasks_deferred.front().id);
++
++        if (best != queue_tasks_deferred.end()) {
++            QUE_DBG("pop deferred task (priority = %d, use slot = %d), id_task = %d\n",
++                    best->priority, id_slot, best->id);
++            queue_tasks.emplace_front(std::move(*best));
++            queue_tasks_deferred.erase(best);
++        } else {
++            // no compatible task, pop the oldest one to keep the queue moving
++            QUE_DBG("pop deferred task (fallback), id_task = %d\n", queue_tasks_deferred.front().id);
+             queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
+             queue_tasks_deferred.pop_front();
+         }
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 9f97793..52bfeff 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -221,6 +221,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+                 return false;
+             }
+ 
++            SRV_INF("[KVRESTORE] op=load slot=%d lcp=%d bytes=%zu ms=%.3f\n",
++                    id_slot, lcp_best, size, (ggml_time_us() - t_start) / 1000.0);
++
+             data.clear();
+             data.shrink_to_fit();
+         }
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 234cd36..bef1093 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -173,6 +173,12 @@ struct server_task {
+     int id_target = -1;
+     int id_slot   = -1;
+ 
++    // agent serving hints, all optional
++    int32_t     priority     = 0;   // higher value is admitted first when slots are contended
++    int32_t     tool_wait_ms = -1;  // predicted tool wait, for logging and future prefetch decisions
++    std::string program_id;         // agent/session id, for tracing
++    int64_t     t_created    = -1;  // request arrival time in microseconds
++
+     // used by parallel sampling (multiple completions from same prompt)
+     int id_parent  = -1;
+     // temporary store of child tasks for scheduling
+@@ -328,6 +334,11 @@ struct server_task {
+         copy.tokens    = tokens.clone();
+         copy.id_slot   = -1; // child tasks cannot specify slot
+ 
++        copy.priority     = priority;
++        copy.tool_wait_ms = tool_wait_ms;
++        copy.program_id   = program_id;
++        copy.t_created    = t_created;
++
+         // use different sampling seed for each child
+         // note: https://github.com/ggml-org/llama.cpp/pull/18700#discussion_r2675115723
+         if (copy.params.sampling.seed != LLAMA_DEFAULT_SEED) {

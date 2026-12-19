@@ -1,0 +1,765 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index e99b48c..5907fb8 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1720,6 +1720,85 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.cache_idle_slots = value;
+         }
+     ).set_env("LLAMA_ARG_CACHE_IDLE_SLOTS").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--sched-policy"}, "{fcfs,srpt}",
++        string_format("prompt prefill scheduling policy (default: %s)", params.sched_policy.c_str()),
++        [](common_params & params, const std::string & value) {
++            if (value != "fcfs" && value != "srpt") {
++                throw std::invalid_argument("sched policy must be 'fcfs' or 'srpt'");
++            }
++            params.sched_policy = value;
++        }
++    ).set_env("LLAMA_ARG_SCHED_POLICY").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--sched-aging-ms"}, "N",
++        string_format("promote prompts that waited longer than N ms ahead of shorter ones (default: %d, 0 = disabled)",
++            params.sched_aging_ms),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("sched aging must be non-negative");
++            }
++            params.sched_aging_ms = value;
++        }
++    ).set_env("LLAMA_ARG_SCHED_AGING_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--sched-prefill-budget"}, "N",
++        string_format("max prompt tokens added per step (default: %d, 0 = n_batch)", params.sched_prefill_budget),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("sched prefill budget must be non-negative");
++            }
++            params.sched_prefill_budget = value;
++        }
++    ).set_env("LLAMA_ARG_SCHED_PREFILL_BUDGET").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--sched-trace"},
++        string_format("log per-step prefill scheduling decisions (default: %s)", params.sched_trace ? "enabled" : "disabled"),
++        [](common_params & params) {
++            params.sched_trace = true;
++        }
++    ).set_env("LLAMA_ARG_SCHED_TRACE").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--sched-budget-slo-ms"}, "N",
++        string_format("target active-decode gap for dynamic prefill budget (default: %d, 0 = static budget)",
++            params.sched_budget_slo_ms),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("sched budget SLO must be non-negative");
++            }
++            params.sched_budget_slo_ms = value;
++        }
++    ).set_env("LLAMA_ARG_SCHED_BUDGET_SLO_MS").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--sched-budget-min"}, "N",
++        string_format("minimum dynamic prefill budget (default: %d)", params.sched_budget_min),
++        [](common_params & params, int value) {
++            if (value < 1) {
++                throw std::invalid_argument("sched budget min must be positive");
++            }
++            params.sched_budget_min = value;
++        }
++    ).set_env("LLAMA_ARG_SCHED_BUDGET_MIN").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--sched-budget-max"}, "N",
++        string_format("maximum dynamic prefill budget (default: %d, 0 = n_batch)", params.sched_budget_max),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("sched budget max must be non-negative");
++            }
++            params.sched_budget_max = value;
++        }
++    ).set_env("LLAMA_ARG_SCHED_BUDGET_MAX").set_examples({LLAMA_EXAMPLE_SERVER}));
++    add_opt(common_arg(
++        {"--sched-budget-cold"}, "N",
++        string_format("per-slot cap for an uncached prompt (default: %d, 0 = no cap)", params.sched_budget_cold),
++        [](common_params & params, int value) {
++            if (value < 0) {
++                throw std::invalid_argument("sched budget cold must be non-negative");
++            }
++            params.sched_budget_cold = value;
++        }
++    ).set_env("LLAMA_ARG_SCHED_BUDGET_COLD").set_examples({LLAMA_EXAMPLE_SERVER}));
+     add_opt(common_arg(
+         {"--context-shift"},
+         {"--no-context-shift"},
+diff --git a/common/common.h b/common/common.h
+index a8e89ed..b458484 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -664,6 +664,18 @@ struct common_params {
+     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
+     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
+ 
++    // agent serving prefill scheduling
++    std::string sched_policy         = "fcfs"; // fcfs or srpt
++    int32_t     sched_aging_ms       = 0;      // 0 = disabled, promote long-waiting prompts after this time
++    int32_t     sched_prefill_budget = 0;      // max prompt tokens per step, 0 = n_batch
++    bool        sched_trace          = false;  // log per-step scheduling decisions
++
++    // dynamic prefill budget: target an active-decode gap, 0 = disabled
++    int32_t     sched_budget_slo_ms = 0;
++    int32_t     sched_budget_min    = 64;
++    int32_t     sched_budget_max    = 0;       // 0 = n_batch
++    int32_t     sched_budget_cold   = 0;       // per-slot cap for an uncached prompt, 0 = no cap
++
+     // llama-connect params
+     bool        server_connect      = false;
+     std::string server_connect_code = "";
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 89f884e..3321dd7 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -27,14 +27,25 @@
+ #include <algorithm>
+ #include <cstddef>
+ #include <cinttypes>
++#include <cstdlib>
+ #include <deque>
+ #include <exception>
+ #include <memory>
++#include <mutex>
+ #include <filesystem>
+ #include <random>
++#include <tuple>
+ #include <utility>
+ #include <fstream>
+ 
++extern "C" void ggml_cpu_fa_get_path_counts(long long out[3]);
++extern "C" void ggml_cpu_fa_reset_path_counts(void);
++extern "C" void ggml_cpu_set_fa_specialized(int mode, int n_prefill, int q_tile);
++extern "C" void ggml_cpu_set_fa_specialized_order(int decode_first);
++extern "C" void ggml_cpu_set_fa_decode_gqa_mode(int mode);
++extern "C" void ggml_cpu_fa_spec_get_calls(long long * out);
++extern "C" void ggml_cpu_fa_spec_reset_calls(void);
++
+ // fix problem with std::min and std::max
+ #if defined(_WIN32)
+ #define WIN32_LEAN_AND_MEAN
+@@ -318,6 +329,12 @@ struct server_slot {
+     // used to determine the slot that has been used the longest
+     int64_t t_last_used = -1;
+ 
++    // prefill scheduling state, times in microseconds
++    int64_t t_prompt_wait_start = -1; // when the current prompt started waiting for prefill
++    int64_t t_prompt_last_add   = -1; // last step that added prompt tokens for this slot
++    int64_t t_last_decode       = -1; // when this slot last produced a decode token
++    double  t_last_gap_ms       = 0.0; // time between the last two decode tokens
++
+     // generation props
+     int32_t n_ctx   = 0;  // context size per slot
+     int32_t n_keep  = 0;
+@@ -376,6 +393,9 @@ struct server_slot {
+             return false;
+         }
+ 
++        SLT_INF(*this, "[KVRESTORE] op=save slot=%d tokens=%zu bytes=%zu ms=%.3f\n",
++                id, prompt.tokens.size(), cur_size_tgt, (ggml_time_us() - t_start) / 1000.0);
++
+         SLT_TRC(*this, "prompt cache save took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+ 
+         return true;
+@@ -464,6 +484,10 @@ struct server_slot {
+         n_accepted_per_pos.clear();
+ 
+         n_predict_max = -1;
++        t_prompt_wait_start = -1;
++        t_prompt_last_add   = -1;
++        t_last_decode       = -1;
++        t_last_gap_ms       = 0.0;
+ 
+         llama_set_sampler(ctx_tgt, id, nullptr);
+ 
+@@ -565,6 +589,14 @@ struct server_slot {
+         return n_predict_max == -1 ? -1 : n_predict_max - (int32_t) stats.n_gen;
+     }
+ 
++    // tokens of the prompt that still need to be prefilled
++    int32_t n_prompt_remaining() const {
++        if (!task) {
++            return 0;
++        }
++        return std::max(0, task->n_tokens() - (int32_t) prompt.n_tokens());
++    }
++
+     bool has_budget() const {
+         return n_predict_max == -1 || n_remaining() > 0;
+     }
+@@ -1125,6 +1157,24 @@ private:
+     // slots / clients
+     std::vector<server_slot> slots;
+ 
++    // per-request trace, written as JSONL when LLAMA_SCHED_TRACE_FILE is set
++    std::mutex    trace_mutex;
++    std::ofstream trace_file;
++    bool          trace_file_opened = false;
++
++    // dynamic prefill budget state
++    int32_t sched_budget_cur   = 256; // current protected budget
++    double  sched_step_ms      = 0.0; // EWMA of a prompt+decode step
++    double  sched_floor_ms     = 0.0; // EWMA of a decode-only step
++    double  sched_gap_ewma     = 0.0; // EWMA of the active-decode gap
++    int32_t sched_over_count   = 0;   // consecutive gaps over SLO
++
++    // batch composition of the last pre_decode(), used by update_budget()
++    int32_t step_prompt_tokens = 0;
++    int32_t step_decode_tokens = 0;
++    int32_t step_gen_slots     = 0;
++    double  step_decode_gap_ms = 0.0;
++
+     int trace = 0;        // env: LLAMA_TRACE
+     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
+     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
+@@ -1233,6 +1283,8 @@ private:
+         params_base.n_outputs_max = output_limits.total;
+         params_base.n_outputs_max_per_seq = output_limits.per_seq;
+ 
++        sched_budget_cur = params_base.sched_prefill_budget > 0 ? params_base.sched_prefill_budget : 256;
++
+         const bool has_mmproj = !params.mmproj.path.empty();
+         const bool has_draft = params.speculative.has_dft();
+         const bool spec_mtp = std::find(params_base.speculative.types.begin(),
+@@ -1570,6 +1622,9 @@ private:
+             };
+ 
+             slot.callback_on_reset = [this](const server_slot & slot) {
++                if (params_base.sched_trace) {
++                    trace_request(slot);
++                }
+                 // flush the generated token stats before reset()
+                 if (slot.stats.n_gen > 0) {
+                     metrics_on_prediction(slot);
+@@ -1833,7 +1888,14 @@ private:
+         slot.prompt_save(*prompt_cache);
+ 
+         if (!slot.prompt_load(*prompt_cache, task.tokens, get_task_lora(task))) {
+-            slot.prompt_clear();
++            // Keep the slot's own prompt when it is still a prefix of the new
++            // task. With --cache-idle-slots the slot may have just been saved
++            // and cleared; prompt_load() returns false when no cached entry is
++            // *strictly* better than the slot's own prompt, and the old code
++            // then cleared a perfectly reusable prefix, forcing a full recompute.
++            if (slot.prompt.tokens.get_common_prefix(task.tokens) == 0) {
++                slot.prompt_clear();
++            }
+         }
+ 
+         prompt_cache->update();
+@@ -3008,7 +3070,11 @@ private:
+                     }
+ 
+                     // the task is not deferred past this point
+-                    if (plan.update_cache && prompt_cache) {
++                    // An explicitly pinned slot (id_slot) skips the LCP/LRU planner and
++                    // therefore leaves plan.update_cache == false. If that slot is empty
++                    // (e.g. just cleared by --cache-idle-slots), it must still consult the
++                    // prompt cache or the request will silently recompute the whole prefix.
++                    if ((plan.update_cache || slot->prompt.tokens.empty()) && prompt_cache) {
+                         update_prompt_cache(*slot, task);
+                     }
+ 
+@@ -3396,6 +3462,56 @@ private:
+         }
+     }
+ 
++    void iterate_prompt_slots(std::function<void(server_slot &)> callback) {
++        if (params_base.sched_policy != "srpt" || mctx) {
++            iterate(slots, callback);
++            return;
++        }
++
++        std::vector<server_slot *> order;
++        std::vector<server_slot *> children;
++
++        order.reserve(slots.size());
++        children.reserve(slots.size());
++
++        for (auto & slot : slots) {
++            if (!slot.is_processing()) {
++                continue;
++            }
++            if (slot.task->is_child()) {
++                children.push_back(&slot);
++            } else {
++                order.push_back(&slot);
++            }
++        }
++
++        const int64_t now = ggml_time_us();
++
++        auto key = [&](const server_slot * slot) {
++            const int32_t remaining = slot->n_prompt_remaining();
++
++            // age since the last time this prompt got a chunk, not since it first
++            // waited: otherwise a long prefill stays "aged" forever and starves
++            // every shorter prompt that arrives later
++            const int64_t t_last = slot->t_prompt_last_add >= 0
++                ? slot->t_prompt_last_add
++                : slot->t_prompt_wait_start;
++            const int64_t wait_us = t_last >= 0 ? now - t_last : 0;
++            const bool aged = params_base.sched_aging_ms > 0 &&
++                wait_us > (int64_t) params_base.sched_aging_ms * 1000;
++
++            // aged prompts first, then shortest remaining prefill first
++            return std::make_tuple(aged ? 0 : 1, aged ? -wait_us : (int64_t) remaining, slot->id);
++        };
++
++        std::stable_sort(order.begin(), order.end(), [&](const server_slot * a, const server_slot * b) {
++            return key(a) < key(b);
++        });
++
++        iterate(order, callback);
++        iterate(children, callback);
++    }
++
+     void abort_all_slots(const std::string & reason) {
+         for (auto & slot : slots) {
+             if (slot.is_processing()) {
+@@ -3497,6 +3613,109 @@ private:
+         return false;
+     }
+ 
++    void trace_request(const server_slot & slot) {
++        if (!slot.task || slot.task->type != SERVER_TASK_TYPE_COMPLETION) {
++            return;
++        }
++
++        const int64_t now       = ggml_time_us();
++        const int64_t t_created = slot.task->t_created > 0 ? slot.task->t_created : now;
++        const int64_t t_start   = slot.stats.t_start      > 0 ? slot.stats.t_start   : now;
++        const int64_t t_first   = slot.stats.t_prompt_last > 0 ? slot.stats.t_prompt_last : now;
++
++        json j = {
++            { "event",              "request" },
++            { "id_task",            slot.task->id },
++            { "id_slot",            slot.id },
++            { "program_id",         slot.task->program_id },
++            { "priority",           slot.task->priority },
++            { "tool_wait_ms",       slot.task->tool_wait_ms },
++            { "n_prompt",           slot.task->n_tokens() },
++            { "n_prompt_cached",    slot.stats.n_prompt_cached },
++            { "n_prompt_processed", slot.stats.n_prompt_processed },
++            { "n_gen",              slot.stats.n_gen },
++            { "admit_wait_ms",      (t_start - t_created) / 1000.0 },
++            { "prefill_ms",         (t_first - t_start) / 1000.0 },
++            { "ttft_ms",            (t_first - t_created) / 1000.0 },
++            { "gen_ms",             (now - t_first) / 1000.0 },
++            { "total_ms",           (now - t_created) / 1000.0 },
++        };
++
++        std::lock_guard<std::mutex> lock(trace_mutex);
++
++        if (!trace_file_opened) {
++            const char * path = getenv("LLAMA_SCHED_TRACE_FILE");
++            if (path && path[0]) {
++                trace_file.open(path, std::ios::app);
++            }
++            trace_file_opened = true;
++        }
++
++        if (trace_file.is_open()) {
++            trace_file << j.dump() << "\n";
++            trace_file.flush();
++        } else {
++            SRV_INF("[AGENTREQ] %s\n", j.dump().c_str());
++        }
++    }
++
++    void update_budget(int64_t t_start_us, int32_t n_prompt, int32_t n_decode, int32_t n_gen, double gap_ms) {
++        if (params_base.sched_budget_slo_ms <= 0) {
++            return;
++        }
++
++        const double step_ms = (ggml_time_us() - t_start_us) / 1000.0;
++
++        if (n_decode > 0 && n_prompt == 0) {
++            // decode-only step, keep the platform floor for diagnostics
++            sched_floor_ms = sched_floor_ms <= 0.0 ? step_ms : 0.8*sched_floor_ms + 0.2*step_ms;
++            return;
++        }
++
++        if (n_prompt <= 0 || n_decode <= 0 || n_gen <= 0) {
++            return;
++        }
++
++        if (gap_ms <= 0.0) {
++            gap_ms = step_ms;
++        }
++
++        sched_step_ms = sched_step_ms <= 0.0 ? step_ms : 0.7*sched_step_ms + 0.3*step_ms;
++        sched_gap_ewma = sched_gap_ewma <= 0.0 ? gap_ms : 0.7*sched_gap_ewma + 0.3*gap_ms;
++
++        if (gap_ms > params_base.sched_budget_slo_ms) {
++            sched_over_count++;
++        } else {
++            sched_over_count = 0;
++        }
++
++        const double slo = (double) params_base.sched_budget_slo_ms;
++
++        // gated AIMD on the decode gap: cold-start spikes must not shrink the
++        // budget, so require 4 consecutive violations before decreasing; recover
++        // quickly when the latest gap has headroom
++        double target = sched_budget_cur;
++        if (sched_over_count >= 4) {
++            target = sched_budget_cur * (0.9 * slo / std::max(gap_ms, 1.0));
++        } else if (gap_ms < 0.6 * slo) {
++            target = sched_budget_cur + std::max(16.0, 0.25 * sched_budget_cur);
++        }
++
++        const int32_t bmin = std::max(1, params_base.sched_budget_min);
++        const int32_t bmax = std::max(bmin, params_base.sched_budget_max > 0
++            ? params_base.sched_budget_max
++            : (int32_t) llama_n_batch(ctx_tgt));
++
++        const int32_t target_i = std::clamp((int32_t) target, bmin, bmax);
++        sched_budget_cur = target_i;
++
++        if (params_base.sched_trace) {
++            SRV_INF("[AGENTBUDGET] step_ms=%.1f gap_ms=%.1f gap_ewma=%.1f over=%d floor_ms=%.1f slo=%d prompt=%d decode=%d gen=%d target=%d budget=%d\n",
++                    step_ms, gap_ms, sched_gap_ewma, sched_over_count, sched_floor_ms, params_base.sched_budget_slo_ms,
++                    n_prompt, n_decode, n_gen, target_i, sched_budget_cur);
++        }
++    }
++
+     void update_slots() {
+ #ifdef DEBUG_TIMINGS
+         static int64_t t_prev = 0;
+@@ -3539,6 +3758,8 @@ private:
+             }
+         }
+ 
++        const int64_t t_step_start = ggml_time_us();
++
+         try {
+             scoped_timer t(t_pre_decode, n_pre_decode);
+             pre_decode();
+@@ -3587,8 +3808,13 @@ private:
+             llama_set_embeddings(ctx_tgt, slot_batched->need_embd());
+         }
+ 
++        const int32_t n_step_prompt = step_prompt_tokens;
++        const int32_t n_step_decode = step_decode_tokens;
++        const int32_t n_step_gen    = step_gen_slots;
++
+         int32_t off_next = 0;
+         int32_t n_batch = llama_n_batch(ctx_tgt);
++        if (params_base.sched_trace) { ggml_cpu_fa_reset_path_counts(); ggml_cpu_fa_spec_reset_calls(); }
+         for (int32_t off = 0; off < batch.size(); off = off_next) {
+             const int32_t n_tokens = std::min(n_batch, batch.size() - off);
+             try {
+@@ -3596,7 +3822,42 @@ private:
+                 // TODO @ngxson : maybe handle n_batch == 1 here instead of inside decode()
+ 
+                 batch.render(off, n_tokens);
++                // experimental phase-aware single-forward specialization (E3):
++                // server batch order is all decode tokens first, then all prompt tokens.
++                static const int spec_env_mode = []() {
++                    const char * e = getenv("GGML_FA_SPECIALIZED");
++                    if (!e || !e[0]) return 0;
++                    if (strcmp(e, "us") == 0) return 3;
++                    if (strcmp(e, "usp") == 0) return 4;
++                    if (strcmp(e, "ufn") == 0) return 5;
++                    return 0;
++                }();
++                if (spec_env_mode != 0) {
++                    int n_p = 0, n_d = 0; bool seen_p = false, dec_first = true;
++                    for (int i = off; i < off + n_tokens; ++i) {
++                        if (batch.tokens[i].is_prompt) { n_p++; seen_p = true; }
++                        else { n_d++; if (seen_p) dec_first = false; }
++                    }
++                    if (n_p > 0 && n_d > 0 && dec_first && n_tokens <= (int) llama_n_ubatch(ctx_tgt)) {
++                        ggml_cpu_set_fa_decode_gqa_mode(2);
++                        ggml_cpu_set_fa_specialized(spec_env_mode, n_p, 4);
++                        ggml_cpu_set_fa_specialized_order(1);
++                    } else {
++                        ggml_cpu_set_fa_specialized(0, 0, 0);
++                    }
++                }
+                 bool ok = decode(n_batch, off);
++                if (spec_env_mode != 0) ggml_cpu_set_fa_specialized(0, 0, 0);
++                if (params_base.sched_trace && ok) {
++                    long long pc[3] = {0,0,0};
++                    long long sc = 0;
++                    ggml_cpu_fa_get_path_counts(pc);
++                    ggml_cpu_fa_spec_get_calls(&sc);
++                    SRV_INF("[AGENTSTEP] step_prompt=%d step_decode=%d batch_tokens=%d ubatch_cfg=%u n_tokens_arg=%d off=%d paths=%lld,%lld,%lld spec=%lld\n",
++                            n_step_prompt, n_step_decode, (int) batch.size(), (unsigned) llama_n_ubatch(ctx_tgt), n_tokens, off, pc[0], pc[1], pc[2], sc);
++                    ggml_cpu_fa_reset_path_counts();
++                    ggml_cpu_fa_spec_reset_calls();
++                }
+ #ifdef DEBUG_TIMINGS
+                 llama_synchronize(ctx_tgt);
+ #endif
+@@ -3626,6 +3887,8 @@ private:
+                 break; // stop any further processing
+             }
+         }
++
++        update_budget(t_step_start, n_step_prompt, n_step_decode, n_step_gen, step_decode_gap_ms);
+     }
+ 
+     // realtime conversations (SERVER_TASK_TYPE_REALTIME) drive their own decode loop, see server_realtime_slot
+@@ -3932,6 +4195,28 @@ private:
+         int32_t n_batch  = llama_n_batch(ctx_tgt);
+         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+ 
++        // prompt tokens added in this step, across all slots
++        int32_t n_prompt_added = 0;
++
++        int32_t n_step_gen = 0;
++        double  max_gap_ms = 0.0;
++        for (auto & slot : slots) {
++            if (slot.state == SLOT_STATE_GENERATING) {
++                n_step_gen++;
++                if (slot.t_last_gap_ms > max_gap_ms) {
++                    max_gap_ms = slot.t_last_gap_ms;
++                }
++            }
++        }
++        step_decode_gap_ms = max_gap_ms;
++
++        // 0 or negative means only the n_batch limit applies
++        const int32_t n_prompt_budget = params_base.sched_budget_slo_ms > 0
++            ? (n_step_gen > 0
++                ? sched_budget_cur
++                : (params_base.sched_budget_max > 0 ? params_base.sched_budget_max : n_batch))
++            : (params_base.sched_prefill_budget > 0 ? params_base.sched_prefill_budget : 0);
++
+         auto & alora_scale       = batch.alora_scale;
+         auto & alora_disabled_id = batch.alora_disabled_id;
+ 
+@@ -3939,7 +4224,7 @@ private:
+         if (params_base.cont_batching || batch.size() == 0) {
+             bool add_ok = true; // false means the batch is full, skip remaining slots
+ 
+-            iterate(slots, [&](server_slot & slot) {
++            iterate_prompt_slots([&](server_slot & slot) {
+                 if (!add_ok || batch.size() >= n_batch) {
+                     return; // batch is full, skip remaining slots
+                 }
+@@ -3978,6 +4263,10 @@ private:
+ 
+                         slot.state = SLOT_STATE_PROCESSING_PROMPT;
+ 
++                        if (slot.t_prompt_wait_start < 0) {
++                            slot.t_prompt_wait_start = ggml_time_us();
++                        }
++
+                         SLT_TRC(slot, "new prompt, n_ctx_slot = %d, n_keep = %d, task.n_tokens = %d\n",
+                                 slot.n_ctx, slot.task->params.n_keep, slot.task->n_tokens());
+ 
+@@ -4398,8 +4687,20 @@ private:
+ 
+                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+ 
++                    // cap a cold (uncached) prompt per slot so a new session does
++                    // not take a full budget_max chunk while others decode
++                    int32_t slot_budget = n_prompt_budget;
++                    if (params_base.sched_budget_cold > 0 && slot.stats.n_prompt_cached == 0) {
++                        slot_budget = slot_budget <= 0
++                            ? params_base.sched_budget_cold
++                            : std::min(slot_budget, params_base.sched_budget_cold);
++                    }
++
+                     // add prompt tokens for processing in the current batch
+-                    while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
++                    while (slot.prompt.n_tokens() < slot.task->n_tokens() &&
++                           batch.size() < n_batch &&
++                           (n_prompt_budget <= 0 || n_prompt_added < n_prompt_budget) &&
++                           (slot_budget <= 0 || (int32_t) (batch.size() - n_tokens_prev) < slot_budget)) {
+                         // get next token to process
+                         llama_token cur_tok = input_tokens[slot.prompt.n_tokens()];
+                         if (cur_tok == LLAMA_TOKEN_NULL) {
+@@ -4439,6 +4740,7 @@ private:
+                             batch.set_decision_group(batch.size() - 1, slot.task->decision.group[slot.prompt.n_tokens()]);
+                         }
+                         slot.prompt.tokens.push_back(cur_tok);
++                        n_prompt_added++;
+ 
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+                         if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
+@@ -4475,6 +4777,20 @@ private:
+                     // the number of tokens added to the batch for the current slot
+                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
+ 
++                    if (n_tokens_cur > 0) {
++                        slot.t_prompt_last_add = ggml_time_us();
++                    }
++
++                    if (params_base.sched_trace && n_tokens_cur > 0) {
++                        const double wait_ms = slot.t_prompt_wait_start >= 0
++                            ? (ggml_time_us() - slot.t_prompt_wait_start) / 1000.0
++                            : 0.0;
++
++                        SLT_INF(slot, "[AGENTSCHED] event=prefill slot=%d added=%d remaining=%d wait_ms=%.1f batch=%d n_batch=%d budget=%d\n",
++                                slot.id, (int) n_tokens_cur, slot.n_prompt_remaining(), wait_ms,
++                                batch.size(), n_batch, n_prompt_budget);
++                    }
++
+                     const auto n_tokens_start = slot.prompt.n_tokens() - n_tokens_cur;
+ 
+                     const bool near_prompt_end = slot.task->n_tokens() < slot.prompt.n_tokens() + n_ubatch;
+@@ -4486,6 +4802,15 @@ private:
+                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
+                         slot.state = SLOT_STATE_DONE_PROMPT;
+ 
++                        if (params_base.sched_trace) {
++                            const double wait_ms = slot.t_prompt_wait_start >= 0
++                                ? (ggml_time_us() - slot.t_prompt_wait_start) / 1000.0
++                                : 0.0;
++
++                            SLT_INF(slot, "[AGENTSCHED] event=prefill_done slot=%d tokens=%d cached=%d wait_total_ms=%.1f\n",
++                                    slot.id, slot.task->n_tokens(), (int) slot.stats.n_prompt_cached, wait_ms);
++                        }
++
+                         GGML_ASSERT(batch.size() > 0);
+ 
+                         // extract the logits only for the last token
+@@ -4539,6 +4864,10 @@ private:
+                 }
+             });
+         }
++
++        step_prompt_tokens = n_prompt_added;
++        step_decode_tokens = batch.size() - n_prompt_added;
++        step_gen_slots     = n_step_gen;
+     }
+ 
+     // see https://github.com/ggml-org/llama.cpp/pull/29969
+@@ -4834,6 +5163,11 @@ private:
+ 
+             slot.stats.n_gen += 1;
+ 
++            if (slot.t_last_decode > 0) {
++                slot.t_last_gap_ms = (t_now - slot.t_last_decode) / 1000.0;
++            }
++            slot.t_last_decode = t_now;
++
+             if (slot.stats.n_gen == 1) {
+                 slot.stats.update_prompt_last();
+                 slot.t_print_last = t_now;
+@@ -4996,6 +5330,11 @@ private:
+ 
+                 slot.stats.n_gen += 1;
+ 
++                if (slot.t_last_decode > 0) {
++                    slot.t_last_gap_ms = (ggml_time_us() - slot.t_last_decode) / 1000.0;
++                }
++                slot.t_last_decode = ggml_time_us();
++
+                 if (!process_token(result, slot)) {
+                     slot.print_timings();
+                     send_final_response(slot);
+@@ -5279,6 +5618,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+     auto & rd = res->rd;
+     auto & params = this->params;
+ 
++    const int64_t t_request = ggml_time_us();
++
+     res->set_req(&req); // will also set spipe if needed
+ 
+     if (!ctx_server.has_cap_chat()) {
+@@ -5333,6 +5674,11 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
+             task.apply_chat_session(chat_session);
+ 
+             task.id_slot = json_value(data, "id_slot", -1);
++
++            task.t_created    = t_request;
++            task.priority     = std::clamp(json_value(data, "agent_priority", 0), -100, 100);
++            task.tool_wait_ms = json_value(data, "tool_wait_ms", -1);
++            task.program_id   = json_value(data, "program_id", std::string());
+             sse_ping_interval = task.params.sse_ping_interval;
+ 
+             // OAI-compat
+diff --git a/tools/server/server-queue.cpp b/tools/server/server-queue.cpp
+index 75daebb..106a406 100644
+--- a/tools/server/server-queue.cpp
++++ b/tools/server/server-queue.cpp
+@@ -90,20 +90,27 @@ int server_queue::get_new_id() {
+ void server_queue::pop_deferred_task(int id_slot) {
+     std::unique_lock<std::mutex> lock(mutex_tasks);
+     if (!queue_tasks_deferred.empty()) {
+-        // try to find a task that uses the specified slot
+-        bool found = false;
++        // pick the highest-priority task that can run on this slot
++        auto best = queue_tasks_deferred.end();
+         for (auto it = queue_tasks_deferred.begin(); it != queue_tasks_deferred.end(); ++it) {
+-            if (it->id_slot == id_slot) {
+-                QUE_DBG("pop deferred task (use slot %d), id_task = %d\n", id_slot, it->id);
+-                queue_tasks.emplace_front(std::move(*it));
+-                queue_tasks_deferred.erase(it);
+-                found = true;
+-                break;
++            if (it->id_slot != -1 && it->id_slot != id_slot) {
++                continue;
++            }
++            if (best == queue_tasks_deferred.end() ||
++                it->priority > best->priority ||
++                (it->priority == best->priority && it->id_slot == id_slot && best->id_slot != id_slot)) {
++                best = it;
+             }
+         }
+-        // if not tasks found using the slot, just pop the first deferred task (default behavior)
+-        if (!found) {
+-            QUE_DBG("pop deferred task, id_task = %d\n", queue_tasks_deferred.front().id);
++
++        if (best != queue_tasks_deferred.end()) {
++            QUE_DBG("pop deferred task (priority = %d, use slot = %d), id_task = %d\n",
++                    best->priority, id_slot, best->id);
++            queue_tasks.emplace_front(std::move(*best));
++            queue_tasks_deferred.erase(best);
++        } else {
++            // no compatible task, pop the oldest one to keep the queue moving
++            QUE_DBG("pop deferred task (fallback), id_task = %d\n", queue_tasks_deferred.front().id);
+             queue_tasks.emplace_front(std::move(queue_tasks_deferred.front()));
+             queue_tasks_deferred.pop_front();
+         }
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 9f97793..52bfeff 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -221,6 +221,9 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
+                 return false;
+             }
+ 
++            SRV_INF("[KVRESTORE] op=load slot=%d lcp=%d bytes=%zu ms=%.3f\n",
++                    id_slot, lcp_best, size, (ggml_time_us() - t_start) / 1000.0);
++
+             data.clear();
+             data.shrink_to_fit();
+         }
+diff --git a/tools/server/server-task.h b/tools/server/server-task.h
+index 234cd36..bef1093 100644
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -173,6 +173,12 @@ struct server_task {
+     int id_target = -1;
+     int id_slot   = -1;
+ 
++    // agent serving hints, all optional
++    int32_t     priority     = 0;   // higher value is admitted first when slots are contended
++    int32_t     tool_wait_ms = -1;  // predicted tool wait, for logging and future prefetch decisions
++    std::string program_id;         // agent/session id, for tracing
++    int64_t     t_created    = -1;  // request arrival time in microseconds
++
+     // used by parallel sampling (multiple completions from same prompt)
+     int id_parent  = -1;
+     // temporary store of child tasks for scheduling
+@@ -328,6 +334,11 @@ struct server_task {
+         copy.tokens    = tokens.clone();
+         copy.id_slot   = -1; // child tasks cannot specify slot
+ 
++        copy.priority     = priority;
++        copy.tool_wait_ms = tool_wait_ms;
++        copy.program_id   = program_id;
++        copy.t_created    = t_created;
++
+         // use different sampling seed for each child
+         // note: https://github.com/ggml-org/llama.cpp/pull/18700#discussion_r2675115723
+         if (copy.params.sampling.seed != LLAMA_DEFAULT_SEED) {

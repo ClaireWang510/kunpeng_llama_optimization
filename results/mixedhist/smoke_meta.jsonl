@@ -1,0 +1,3 @@
+{"strategy":"U_N","rep":0,"B":2,"M":64,"threads":32,"lens":[16384,1024],"total_tokens":65,"rc":0,"wall_ms":9141.92,"ms_per_tok":140.645,"path_counts":[0,0,0]}
+{"strategy":"U_F","rep":0,"B":2,"M":64,"threads":32,"lens":[16384,1024],"total_tokens":65,"rc":0,"wall_ms":6074.05,"ms_per_tok":93.4469,"path_counts":[0,0,36]}
+{"strategy":"U_S","rep":0,"B":2,"M":64,"threads":32,"lens":[16384,1024],"total_tokens":65,"rc":0,"wall_ms":1848.37,"ms_per_tok":28.4365,"path_counts":[0,0,36]}
